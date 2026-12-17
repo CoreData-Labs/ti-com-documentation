@@ -30,7 +30,6 @@ Pull before a run, and commit and push PDFs/ (including deletions) after it.
 """  # End of the description.
 
 import argparse  # Command line arguments.
-import getpass  # Reads the verification code without echoing it.
 import html  # Decodes HTML entities.
 import json  # Writes the browser preferences file.
 import logging  # Console logging.
@@ -627,9 +626,9 @@ def prompt_for_otp(
             print(notice)  # Show it.
         print()  # Blank line.
         while True:  # Until the input is usable.
-            entry = getpass.getpass(
+            entry = input(
                 "Verification code: "
-            ).strip()  # Not echoed or logged.
+            ).strip()  # Shown on screen as typed, never logged.
             if entry.lower() in ("r", "resend"):  # New code wanted?
                 return None  # Signal a resend.
             if entry.lower() in ("q", "quit"):  # Stop wanted?
