@@ -1,11 +1,16 @@
-"""Store every TI.com PDF and all scraper metadata in one SQLite database.
+"""Store every TI.com PDF in PDFs/ and all scraper metadata in one SQLite database.
 
 export MYTI_USERNAME="example@example.com"
 export MYTI_PASSWORD="password"
 
 PDFs/ is the only data shared between systems (commit it to Git).
 The SQLite database is a local cache on each system: never commit or copy it.
-Deleting it is safe; the next run rebuilds it from PDFs/ and TI.com.
+It holds only metadata and file references (file name, path inside PDFs/ and
+source URL), never PDF bytes or file sizes. Deleting it is safe; the next run
+rebuilds it from PDFs/ and TI.com.
+
+If myTI asks for an email verification code, the program pauses, asks for the
+six-digit code in this terminal and continues in the same browser session.
 
 Choose what to run:
   python3 main.py                     run both scrapers, one after the other
@@ -13,7 +18,7 @@ Choose what to run:
   python3 main.py product-category    run only the product category scraper and downloader
 
 Each run works in this order:
-1. Save every file in PDFs/ into the database.
+1. Reference every file in PDFs/ in the database.
 2. Search the TI.com techdoc catalog and download only files PDFs/ does not have.
 3. Collect PDFs from every TI product category. When both scrapers run, this
    starts only if step 2 had no failures.
@@ -25,7 +30,7 @@ Pull before a run, and commit and push PDFs/ (including deletions) after it.
 """  # End of the description.
 
 import argparse  # Command line arguments.
-import hashlib  # SHA-256 checksums.
+import getpass  # Reads the verification code without echoing it.
 import html  # Decodes HTML entities.
 import json  # Writes the browser preferences file.
 import logging  # Console logging.
@@ -41,7 +46,7 @@ import threading  # Runs the stall watchdog beside the scraper.
 import time  # Timestamps and pauses.
 from concurrent.futures import (
     ThreadPoolExecutor,
-)  # Parallel file reading during import.
+)  # Parallel file checking during import.
 from contextlib import contextmanager  # Builds the transaction helper.
 from enum import IntEnum  # Named status numbers.
 from pathlib import Path  # File system paths.
@@ -90,6 +95,12 @@ LOGIN_LINK_SELECTOR = 'a.ti-login-link, a[href*="secure-link-forward"], a[href*=
 GROUP_SELECTOR = "#productsList"  # Product group dropdown.
 TYPE_SELECTOR = "#docCategoryIdList"  # Document type dropdown.
 FAMILY_SELECTOR = '#familyIdList, select[name="familyId"], #familyId'  # Possible sub-family dropdowns.
+OTP_FIELD_SELECTOR = '#passcode, input[name="otp"]'  # The verification code field.
+OTP_FORM_SELECTOR = "#form"  # The email authentication form.
+OTP_VERIFY_SELECTOR = "#verifybutton"  # The custom Continue button (Shadow DOM).
+OTP_RESEND_SELECTOR = "#resendbutton"  # The custom Resend code button (Shadow DOM).
+OTP_RESEND_TEXT_SELECTOR = "#resendDesc"  # Expiry and remaining-attempt text.
+OTP_ERROR_SELECTOR = '.error, .u-error, .error-message, .u-text-error, .ti-error, [role="alert"]'  # Possible error messages.
 PDF_URL_PATH_PREFIXES = tuple(  # Path beginnings that may point to a PDF.
     f"/lit/{part}/"
     for part in "pdf gpn ds ug an sl sp sw wp ss ml sy".split()  # One prefix for each literature category.
@@ -112,7 +123,10 @@ OPTIONAL_DROPDOWN_TIMEOUT_MILLISECONDS = (
 )
 FIRST_RESULT_TIMEOUT_MILLISECONDS = 30_000  # Wait for the first result link.
 DOWNLOAD_START_TIMEOUT_SECONDS = 90  # Wait for a download to begin.
-TWO_FA_TIMEOUT_SECONDS = 300  # Time allowed to enter the 2FA code.
+TWO_FA_TIMEOUT_SECONDS = 300  # Time allowed for the redirect after the 2FA code.
+OTP_LENGTH = 6  # Digits in a verification code.
+OTP_DEFAULT_ATTEMPTS = 5  # Attempts assumed when the page does not state them.
+OTP_RESULT_TIMEOUT_SECONDS = 30  # Wait for the website to answer a submitted code.
 LIKELY_RESULT_CAP = 1000  # TI cuts result lists at about this size.
 REFRESH_AFTER_DAYS = 28  # Age at which searches are repeated.
 EMPTY_REFRESH_AFTER_DAYS = 1  # Empty results are rechecked sooner.
@@ -133,17 +147,23 @@ RESTART_COUNT_VARIABLE = (
 )
 
 LOCAL_INDEX: dict[str, Path] = {}  # Name key to a file that exists in PDFs/.
-DATABASE_INDEX: dict[str, int] = {}  # Name key to the database row holding the PDF.
+DATABASE_INDEX: dict[str, int] = {}  # Name key to the database row referencing the PDF.
+ACTIVITY_HANDLER = None  # Console handler, shared so the watchdog can be paused.
 LITERATURE_REVISION = re.compile(
     r"(s[a-z]{2}[a-z0-9]{3}\d|am[a-z]{2}\d{3})([a-z]{1,2})?(?:_\d+)?"
 )  # Splits a TI literature number from its revision.
+OBSOLETE_DOCUMENT_COLUMNS = {
+    "pdf_data",
+    "file_size_bytes",
+    "sha256_checksum",
+}  # Columns removed from the documents table.
 
 logger = logging.getLogger("ti_catalog_scraper")  # Application logger.
 
 
 class DownloadStatus(IntEnum):  # State of one document link.
     DISCOVERED = 0  # Found but not processed.
-    DOWNLOADED = 1  # PDF saved in the database.
+    DOWNLOADED = 1  # PDF saved in PDFs/ and referenced in the database.
     SKIPPED_NON_PDF = 2  # The link is not a PDF.
     SKIPPED_DUPLICATE = 3  # Another link already saved this PDF.
     FAILED = 4  # Failed and must be retried.
@@ -183,6 +203,18 @@ class SkipDocument(Exception):  # Error that skips one document.
     """A link that must be skipped, not retried."""  # Describes the error.
 
 
+def documents_table_sql(
+    name="documents",
+):  # One definition for the table and its migration copy.
+    return f"""CREATE TABLE IF NOT EXISTS {name} (  -- One row per document link.
+        document_id INTEGER PRIMARY KEY, extracted_url TEXT NOT NULL UNIQUE,  -- Row number and original link.
+        resolved_pdf_url TEXT, normalized_filename TEXT UNIQUE, file_path TEXT, content_type TEXT,  -- Final address, file name, path inside PDFs/ and type.
+        download_status INTEGER NOT NULL CHECK (download_status BETWEEN 0 AND 5),  -- Current document state.
+        error_message TEXT, updated_at INTEGER NOT NULL)"""  # Skip or failure reason and time of last change.
+
+
+RESOLVED_URL_INDEX = "CREATE INDEX IF NOT EXISTS documents_by_resolved_url ON documents(resolved_pdf_url) WHERE resolved_pdf_url IS NOT NULL"  # Speeds up duplicate lookups.
+
 TABLE_STATEMENTS = [  # Database layout, created only when missing.
     "CREATE TABLE IF NOT EXISTS product_groups (root_family_id INTEGER PRIMARY KEY, product_group_name TEXT NOT NULL)",  # Product group names.
     "CREATE TABLE IF NOT EXISTS document_types (doc_category_id INTEGER PRIMARY KEY, document_type_name TEXT NOT NULL)",  # Document type names.
@@ -197,18 +229,12 @@ TABLE_STATEMENTS = [  # Database layout, created only when missing.
         total_links_found INTEGER NOT NULL DEFAULT 0,  -- Number of links found.
         last_updated_at INTEGER NOT NULL,  -- Time of the search.
         PRIMARY KEY (root_family_id, doc_category_id)) WITHOUT ROWID""",  # One row per group and type pair.
-    """CREATE TABLE IF NOT EXISTS documents (  -- One row per document link.
-        document_id INTEGER PRIMARY KEY, extracted_url TEXT NOT NULL UNIQUE,  -- Row number and original link.
-        resolved_pdf_url TEXT, normalized_filename TEXT UNIQUE, content_type TEXT,  -- Final address, saved file name and type.
-        file_size_bytes INTEGER, sha256_checksum BLOB, pdf_data BLOB,  -- Size, checksum and the PDF bytes.
-        download_status INTEGER NOT NULL CHECK (download_status BETWEEN 0 AND 5),  -- Current document state.
-        error_message TEXT, updated_at INTEGER NOT NULL)""",  # Skip or failure reason and time of last change.
+    documents_table_sql(),  # Metadata and file references, never PDF bytes.
     """CREATE TABLE IF NOT EXISTS document_categories_map (  -- Records where each link appeared.
         document_id INTEGER NOT NULL REFERENCES documents ON DELETE CASCADE,  -- The document.
         root_family_id INTEGER NOT NULL REFERENCES product_groups,  -- Its product group.
         doc_category_id INTEGER NOT NULL REFERENCES document_types,  -- Its document type.
         PRIMARY KEY (document_id, root_family_id, doc_category_id)) WITHOUT ROWID""",  # Prevents repeated entries.
-    "CREATE INDEX IF NOT EXISTS documents_by_resolved_url ON documents(resolved_pdf_url) WHERE resolved_pdf_url IS NOT NULL",  # Speeds up duplicate lookups.
     "CREATE TABLE IF NOT EXISTS product_categories (category_url TEXT PRIMARY KEY, category_name TEXT NOT NULL, pages_done INTEGER NOT NULL DEFAULT 0, total_pages INTEGER, total_records INTEGER, completed_at INTEGER)",  # Category and page progress.
     "CREATE TABLE IF NOT EXISTS product_pdf_urls (pdf_url TEXT PRIMARY KEY, category_url TEXT NOT NULL, page_number INTEGER NOT NULL, origin TEXT NOT NULL)",  # Unique catalog addresses.
 ]  # End of the database layout.
@@ -223,6 +249,16 @@ class RedactingFormatter(logging.Formatter):  # Hides secrets in console output.
         text = re.sub(
             r"(login\.ti\.com[^\s'\"?#]*)[?#][^\s'\"]*", r"\1?[redacted]", text
         )  # Hide the query of login addresses.
+        text = re.sub(
+            r"""(?i)\b(fill|press_sequentially|type)\((['"])[0-9]{4,8}\2""",
+            r"\1(\2[redacted]\2",
+            text,
+        )  # Hide verification codes that browser errors may echo.
+        text = re.sub(
+            r"(?i)\b(otp|passcode|csrftoken|state\.token|selected\.device\.id)(=|:\s*)[^&\s'\"]+",
+            r"\1\2[redacted]",
+            text,
+        )  # Hide verification and authentication fields.
         return re.sub(  # Hide secret query parameters.
             r"(?i)([?&#](?:access_token|id_token|token|code|state|session\w*|ticket|saml\w*|auth\w*|sig\w*)=)[^&\s'\"]+",  # Names of parameters that hold secrets.
             r"\1[redacted]",  # Keep the name and replace the value.
@@ -236,10 +272,24 @@ class ActivityHandler(
     def __init__(self):  # Sets up the handler.
         super().__init__(sys.stdout)  # Write to standard output.
         self.last_activity = time.monotonic()  # Start the inactivity clock.
+        self.paused = False  # True while the program waits for the person.
 
     def emit(self, record):  # Runs for every log message.
         self.last_activity = time.monotonic()  # A message shows the program is alive.
         super().emit(record)  # Print the message.
+
+
+@contextmanager  # Allows use in a with statement.
+def watchdog_paused():  # Waiting for terminal input must not look like a frozen program.
+    handler = ACTIVITY_HANDLER  # The shared console handler.
+    if handler is not None:  # Is there a handler?
+        handler.paused = True  # Stop the stall check.
+    try:  # The wait may be interrupted.
+        yield  # Run the caller's wait.
+    finally:  # Always resume.
+        if handler is not None:  # Is there a handler?
+            handler.last_activity = time.monotonic()  # Restart the inactivity clock.
+            handler.paused = False  # Resume the stall check.
 
 
 def restart_process(
@@ -273,8 +323,9 @@ def watch_for_stall(
     while True:  # Run for the life of the program.
         time.sleep(5)  # Check every five seconds.
         if (
-            time.monotonic() - handler.last_activity > STALL_LIMIT_SECONDS
-        ):  # Has nothing been logged for too long?
+            not handler.paused
+            and time.monotonic() - handler.last_activity > STALL_LIMIT_SECONDS
+        ):  # Has nothing been logged for too long (and nobody is typing a code)?
             restart_process(
                 "no progress; a browser call is frozen"
             )  # Restart to recover.
@@ -469,6 +520,216 @@ def recover(
     time.sleep(2 * attempt_number)  # Short pause before retrying.
 
 
+# ----------------------------------------------------------------------------
+# Email two-factor authentication (code typed in the terminal)
+# ----------------------------------------------------------------------------
+def read_remaining_attempts(
+    page,
+):  # Reads "N attempt(s) remaining" from the page, if shown.
+    try:  # The text may be hidden or the page may be changing.
+        text = (
+            page.locator(OTP_RESEND_TEXT_SELECTOR).first.text_content(timeout=2_000)
+            or ""
+        )  # Hidden text is still readable.
+    except PlaywrightError:  # The element is missing.
+        return None  # Unknown.
+    match = re.search(r"(\d+)\s*attempt", text, re.IGNORECASE)  # Find the number.
+    return int(match.group(1)) if match else None  # Number or unknown.
+
+
+def click_ti_button(page, host_selector):  # Clicks a ti-button through its Shadow DOM.
+    host = page.locator(host_selector).first  # The custom element.
+    inner = host.locator("button").first  # Locators pierce open shadow roots.
+    try:  # Prefer the real button inside the component.
+        inner.click(timeout=10_000)  # Click it.
+    except PlaywrightError as error:  # The inner button could not be clicked.
+        logger.warning(
+            "Clicking the inner button of %s failed (%s); clicking the custom element instead",
+            host_selector,
+            type(error).__name__,
+        )  # Report the fallback.
+        host.click(timeout=10_000)  # Click the outer element.
+
+
+def wait_until_verify_enabled(
+    page, timeout_milliseconds
+):  # The site enables Continue only for a valid code.
+    try:  # The button may stay disabled.
+        page.wait_for_function(  # Check host and shadow button.
+            "selector => { const host = document.querySelector(selector); if (!host) return false; "  # Find the component.
+            "const inner = host.shadowRoot && host.shadowRoot.querySelector('button'); "  # Its inner button.
+            "return !host.hasAttribute('disabled') && !(inner && inner.disabled); }",  # Both must be enabled.
+            arg=OTP_VERIFY_SELECTOR,  # Selector passed to the page.
+            timeout=timeout_milliseconds,  # Time limit.
+        )  # End of the wait.
+        return True  # Enabled.
+    except PlaywrightTimeoutError:  # Still disabled.
+        return False  # Not enabled.
+
+
+def submit_otp(
+    page, code
+):  # Types the code and presses Continue; returns False if Continue never enabled.
+    field = page.locator(OTP_FIELD_SELECTOR).first  # The code field.
+    field.fill(code)  # Enter the code.
+    if not wait_until_verify_enabled(page, 5_000):  # Did the form not react?
+        logger.warning(
+            "The Continue button stayed disabled after filling the code; typing it key by key"
+        )  # Report the fallback.
+        field.fill("")  # Clear the field.
+        field.press_sequentially(code, delay=60)  # Real key events.
+        if not wait_until_verify_enabled(page, 5_000):  # Still disabled?
+            return False  # The website did not accept the input.
+    click_ti_button(page, OTP_VERIFY_SELECTOR)  # Submit.
+    return True  # Submitted.
+
+
+def wait_for_otp_outcome(page):  # Returns ("accepted" | "rejected", detail).
+    time.sleep(2)  # Let an earlier message disappear or a new one appear.
+    deadline = time.monotonic() + OTP_RESULT_TIMEOUT_SECONDS  # Latest time to wait.
+    while time.monotonic() < deadline:  # Poll for a result.
+        host = (urlsplit(page.url).hostname or "").lower()  # Current host.
+        if host.endswith("ti.com") and host != LOGIN_HOST:  # Back on TI?
+            return "accepted", ""  # Authentication succeeded.
+        try:  # The page may be navigating.
+            errors = page.locator(OTP_ERROR_SELECTOR)  # Possible messages.
+            for index in range(min(errors.count(), 5)):  # Check a few.
+                item = errors.nth(index)  # One candidate.
+                if item.is_visible():  # Is it shown?
+                    text = " ".join(
+                        (item.inner_text(timeout=1_000) or "").split()
+                    )  # Its text.
+                    if text:  # Not empty?
+                        return "rejected", text[:150]  # The website refused the code.
+        except PlaywrightError:  # Page changed; look again.
+            logger.debug("Error message check interrupted", exc_info=True)  # Record it.
+        page.wait_for_timeout(500)  # Short pause.
+    return "rejected", "no confirmation from the website"  # Nothing happened.
+
+
+def prompt_for_otp(
+    remaining, notice
+):  # Reads the code, or None when a new one is wanted.
+    if not sys.stdin.isatty():  # Nobody can type.
+        raise StopScraping(
+            "Email 2FA is required but no interactive terminal is available"
+        )  # Explain it.
+    with watchdog_paused():  # Do not restart while waiting for the person.
+        print()  # Blank line.
+        print("=" * 50)  # Banner.
+        print("EMAIL TWO-FACTOR AUTHENTICATION REQUIRED")  # Banner.
+        print("=" * 50)  # Banner.
+        print("A verification code has been sent to your email.")  # Instructions.
+        print("Please enter the six-digit verification code below.")  # Instructions.
+        print("Type 'resend' for a new code or 'quit' to stop.")  # Extra choices.
+        print(f"Attempts remaining: {remaining}")  # Limit.
+        if notice:  # Is there a message from the last try?
+            print(notice)  # Show it.
+        print()  # Blank line.
+        while True:  # Until the input is usable.
+            entry = getpass.getpass(
+                "Verification code: "
+            ).strip()  # Not echoed or logged.
+            if entry.lower() in ("r", "resend"):  # New code wanted?
+                return None  # Signal a resend.
+            if entry.lower() in ("q", "quit"):  # Stop wanted?
+                raise StopScraping("Stopped by the user during email 2FA")  # Stop.
+            if re.fullmatch(rf"[0-9]{{{OTP_LENGTH}}}", entry):  # Exactly six digits?
+                return entry  # Usable code.
+            print(
+                f"Invalid code: it must be exactly {OTP_LENGTH} digits (0-9). Try again."
+            )  # Ask again without using up an attempt.
+
+
+def request_new_code(page):  # Presses Resend code.
+    logger.info("Requesting a new email verification code")  # Report it.
+    click_ti_button(page, OTP_RESEND_SELECTOR)  # Press the button.
+    try:  # The confirmation text becomes visible.
+        page.locator(OTP_RESEND_TEXT_SELECTOR).first.wait_for(
+            state="visible", timeout=10_000
+        )  # Wait for it.
+        logger.info(
+            "A new verification code was requested; attempts remaining according to the page: %s",
+            read_remaining_attempts(page),
+        )  # Report it.
+    except PlaywrightTimeoutError:  # No confirmation.
+        logger.warning(
+            "The resend confirmation text did not appear; the code may still have been sent"
+        )  # Explain it.
+
+
+def complete_email_two_factor(
+    page,
+):  # Handles the email verification page in the live browser session.
+    try:  # The heading is only informative.
+        heading = (
+            page.locator("h2").first.inner_text(timeout=2_000) or ""
+        ).strip()  # Page heading.
+    except PlaywrightError:  # No heading.
+        heading = ""  # Unknown.
+    logger.info(
+        "Authentication state detected: email verification page (heading=%r, form present=%s)",
+        heading,
+        page.locator(OTP_FORM_SELECTOR).count() > 0,
+    )  # Report the state.
+    remaining = read_remaining_attempts(page)  # Attempts the website allows.
+    if remaining is None:  # Not stated.
+        remaining = OTP_DEFAULT_ATTEMPTS  # Assume the usual limit.
+    notice = ""  # Message shown at the next prompt.
+    while True:  # One pass per code.
+        if remaining <= 0:  # No tries left.
+            raise StopScraping(
+                "No email verification attempts remain; wait and run the script again"
+            )  # Stop.
+        code = prompt_for_otp(remaining, notice)  # Ask the person.
+        if code is None:  # Resend requested.
+            request_new_code(page)  # Ask the website.
+            remaining = read_remaining_attempts(page) or remaining  # Refresh the limit.
+            notice = (
+                "A new code was requested. Use the newest email."  # Tell the person.
+            )
+            continue  # Ask again.
+        logger.info(
+            "Submitting a verification code (%d attempt(s) remaining before this try)",
+            remaining,
+        )  # Never includes the code.
+        try:  # Browser errors can echo the typed text.
+            submitted = submit_otp(page, code)  # Enter and submit.
+        except PlaywrightError as error:  # Remove the code from the message.
+            raise PlaywrightError(
+                str(error).replace(code, "[redacted]")
+            ) from None  # Safe error.
+        finally:  # Do not keep the code.
+            code = None  # Forget it.
+        if submitted:  # Was it sent?
+            outcome, detail = wait_for_otp_outcome(page)  # Wait for the answer.
+        else:  # Continue never enabled.
+            outcome, detail = (
+                "rejected",
+                "the form did not accept the code",
+            )  # Treat as refused.
+        if outcome == "accepted":  # Success.
+            logger.info("Email two-factor authentication succeeded")  # Report it.
+            return  # Continue the workflow.
+        shown = read_remaining_attempts(page)  # What the page says now.
+        remaining = (
+            min(shown, remaining - 1) if shown is not None else remaining - 1
+        )  # One try used.
+        logger.warning(
+            "Verification code was not accepted (%s); %d attempt(s) remaining",
+            detail,
+            remaining,
+        )  # Report it.
+        hint = (
+            " It may have expired; type 'resend' for a new code."
+            if re.search("expire|invalid|incorrect|not accepted", detail, re.IGNORECASE)
+            else ""
+        )  # Helpful suggestion.
+        notice = (
+            f"The code was not accepted ({detail}).{hint}"  # Shown at the next prompt.
+        )
+
+
 def login_to_ti(session):  # Signs in to the myTI account.
     for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):  # Limited number of attempts.
         try:  # A step may fail.
@@ -531,22 +792,20 @@ def login_to_ti(session):  # Signs in to the myTI account.
                 )  # Continue.
 
             try:  # A 2FA code may be requested.
-                page.locator('#passcode, input[name="otp"]').first.wait_for(
+                page.locator(OTP_FIELD_SELECTOR).first.wait_for(
                     state="visible", timeout=12_000
                 )  # Wait for the code field.
-                logger.warning(
-                    "2FA required: enter the code in the browser window within %d seconds",
-                    TWO_FA_TIMEOUT_SECONDS,
-                )  # Ask the person to act.
             except PlaywrightTimeoutError:  # No code was requested.
                 logger.info(
                     "No 2FA prompt appeared; waiting for the redirect back to ti.com"
                 )  # Continue waiting.
+            else:  # The email verification page is showing.
+                complete_email_two_factor(page)  # Ask for the code in the terminal.
 
             page.wait_for_function(  # Wait until the browser is back on TI.
                 "loginHost => location.hostname.endsWith('ti.com') && location.hostname !== loginHost",  # Condition checked inside the page.
                 arg=LOGIN_HOST,  # Login host passed to that condition.
-                timeout=TWO_FA_TIMEOUT_SECONDS * 1000,  # Allow time for the 2FA code.
+                timeout=TWO_FA_TIMEOUT_SECONDS * 1000,  # Allow time for the redirect.
             )  # End of the wait.
             page.wait_for_load_state("load")  # Let the page finish loading.
             logger.info(
@@ -584,6 +843,159 @@ def transaction(connection):  # All writes succeed together or none do, even on 
     connection.execute("COMMIT")  # Save the writes.
 
 
+def export_legacy_pdfs(
+    connection,
+):  # Makes sure every PDF held in the old column exists in PDFs/ first.
+    LOCAL_PDF_DIRECTORY.mkdir(
+        parents=True, exist_ok=True
+    )  # Create the folder if needed.
+    LOCAL_INDEX.clear()  # Rebuild the list of existing files.
+    for path in find_local_pdfs():  # Every local PDF.
+        index_local_file(path)  # Remember it.
+    rows = connection.execute(
+        "SELECT document_id, normalized_filename FROM documents WHERE pdf_data IS NOT NULL AND normalized_filename IS NOT NULL"
+    ).fetchall()  # Names only; bytes are read one row at a time.
+    logger.info(
+        "Migration: checking %d database-stored PDFs against %s",
+        len(rows),
+        LOCAL_PDF_DIRECTORY,
+    )  # Report the job.
+    exported = already = unusable = 0  # Counters.
+    for number, (document_id, name) in enumerate(rows, start=1):  # Each stored PDF.
+        if local_file_for([name]) is not None or has_newer_revision(
+            name
+        ):  # On disk already?
+            already += 1  # Nothing to do.
+        else:  # Only the database has it.
+            data = connection.execute(
+                "SELECT pdf_data FROM documents WHERE document_id = ?", (document_id,)
+            ).fetchone()[
+                0
+            ]  # Load just this PDF.
+            if not is_valid_pdf_bytes(data):  # Damaged?
+                unusable += 1  # It will be downloaded again.
+                logger.warning(
+                    "Migration: database copy of %s (record %d) is damaged; it will be downloaded again",
+                    name,
+                    document_id,
+                )  # Report it.
+            else:  # Good bytes.
+                write_local_copy(name, data)  # Never overwrites.
+                if local_file_for([name]) is None and not has_newer_revision(
+                    name
+                ):  # Still missing?
+                    raise StopScraping(
+                        f"Migration aborted: could not write {name} to {LOCAL_PDF_DIRECTORY}; nothing was changed"
+                    )  # Protect the data.
+                exported += 1  # Written.
+        if number % PROGRESS_INTERVAL == 0:  # Time to report?
+            logger.info(
+                "Migration progress: %d of %d stored PDFs checked", number, len(rows)
+            )  # Keeps the watchdog satisfied.
+    logger.info(
+        "Migration: %d PDFs written to PDFs/, %d were already there, %d unusable",
+        exported,
+        already,
+        unusable,
+    )  # Report the result.
+
+
+def migrate_documents_table(
+    connection,
+):  # Removes PDF bytes, sizes and checksums; safe to repeat.
+    columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(documents)")
+    }  # Current layout.
+    obsolete = columns & OBSOLETE_DOCUMENT_COLUMNS  # Columns to drop.
+    if not obsolete and "file_path" in columns:  # Already current.
+        return  # Nothing to do.
+    logger.info(
+        "Migrating table documents in %s: removing columns %s, adding file_path",
+        DATABASE_PATH,
+        sorted(obsolete) or "none",
+    )  # Report it.
+    size_before = DATABASE_PATH.stat().st_size  # Size before.
+    if "pdf_data" in columns:  # Old bytes exist.
+        export_legacy_pdfs(connection)  # Secure them on disk first.
+    path_source = (
+        "file_path" if "file_path" in columns else "NULL"
+    )  # Filled in by the folder import.
+    connection.execute(
+        "PRAGMA foreign_keys = OFF"
+    )  # Dropping the table must not cascade into other tables.
+    try:  # Always switch the setting back on.
+        with transaction(connection):  # Copy, check and swap as one change.
+            connection.execute(
+                "DROP TABLE IF EXISTS documents_new"
+            )  # Leftover of an interrupted run.
+            connection.execute(documents_table_sql("documents_new"))  # New layout.
+            connection.execute(
+                "INSERT INTO documents_new (document_id, extracted_url, resolved_pdf_url, normalized_filename, "
+                "file_path, content_type, download_status, error_message, updated_at) "
+                f"SELECT document_id, extracted_url, resolved_pdf_url, normalized_filename, {path_source}, "
+                "content_type, download_status, error_message, updated_at FROM documents"
+            )  # Keep every record and its identifier, so relationships stay valid.
+            old_count = connection.execute("SELECT COUNT(*) FROM documents").fetchone()[
+                0
+            ]  # Rows before.
+            new_count = connection.execute(
+                "SELECT COUNT(*) FROM documents_new"
+            ).fetchone()[
+                0
+            ]  # Rows after.
+            if old_count != new_count:  # Anything lost?
+                raise StopScraping(
+                    f"Migration aborted: copied {new_count} of {old_count} document rows"
+                )  # Roll back.
+            connection.execute("DROP TABLE documents")  # Remove the old table.
+            connection.execute(
+                "ALTER TABLE documents_new RENAME TO documents"
+            )  # Use the new one.
+            connection.execute(RESOLVED_URL_INDEX)  # Recreate the lookup index.
+            if connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall():  # Broken relationships?
+                raise StopScraping(
+                    "Migration aborted: foreign key check failed"
+                )  # Roll back.
+    finally:  # Restore the setting.
+        connection.execute("PRAGMA foreign_keys = ON")  # Enforce links again.
+    connection.execute("VACUUM")  # Give the freed space back to the file system.
+    logger.info(
+        "Migration finished: %d document rows preserved, database size %d -> %d bytes",
+        new_count,
+        size_before,
+        DATABASE_PATH.stat().st_size,
+    )  # Report the result.
+
+
+def create_safeguards(
+    connection,
+):  # Database-level protection against duplicate downloads.
+    with transaction(connection):  # One change.
+        demoted = connection.execute(  # Keep the oldest of any repeated stored copies.
+            "UPDATE documents SET download_status = ?, normalized_filename = NULL, file_path = NULL, "
+            "error_message = 'duplicate of another stored copy' "
+            "WHERE download_status = ? AND resolved_pdf_url IS NOT NULL AND document_id NOT IN "
+            "(SELECT MIN(document_id) FROM documents WHERE download_status = ? AND resolved_pdf_url IS NOT NULL "
+            "GROUP BY resolved_pdf_url)",
+            (
+                DownloadStatus.SKIPPED_DUPLICATE,
+                DownloadStatus.DOWNLOADED,
+                DownloadStatus.DOWNLOADED,
+            ),
+        ).rowcount  # Rows changed.
+        connection.execute(  # At most one downloaded row per final address.
+            "CREATE UNIQUE INDEX IF NOT EXISTS documents_one_download_per_url ON documents(resolved_pdf_url) "
+            f"WHERE download_status = {int(DownloadStatus.DOWNLOADED)} AND resolved_pdf_url IS NOT NULL"
+        )  # Unique index.
+    if demoted:  # Did anything need fixing?
+        logger.warning(
+            "Recorded %d repeated downloaded rows as duplicates; no PDF file was touched",
+            demoted,
+        )  # Report it.
+
+
 def open_database():  # The exclusive lock stops two runs sharing one local database.
     connection = sqlite3.connect(
         DATABASE_PATH, isolation_level=None, timeout=5
@@ -600,6 +1012,10 @@ def open_database():  # The exclusive lock stops two runs sharing one local data
         with transaction(connection):  # Create tables as one change.
             for statement in TABLE_STATEMENTS:  # Each layout statement.
                 connection.execute(statement)  # Run it.
+        migrate_documents_table(connection)  # Older databases hold PDF bytes and sizes.
+        with transaction(connection):  # Index creation as one change.
+            connection.execute(RESOLVED_URL_INDEX)  # Lookup index.
+        create_safeguards(connection)  # Unique constraints that block duplicates.
     except sqlite3.Error as error:  # The database cannot be used.
         connection.close()  # Release the file.
         logger.error(
@@ -611,6 +1027,9 @@ def open_database():  # The exclusive lock stops two runs sharing one local data
         raise StopScraping(
             f"Cannot use {DATABASE_PATH.name}: {error}. Is another copy running?"
         ) from error  # Stop with the likely cause.
+    except StopScraping:  # Migration problem.
+        connection.close()  # Release the file.
+        raise  # Pass it on.
     logger.info("Opened database %s", DATABASE_PATH)  # Report success.
     return connection  # Return the open database.
 
@@ -657,10 +1076,8 @@ def save_document(  # The single insert or update path, so every skip gets logge
     resolved_pdf_url=None,  # Final address.
     normalized_filename=None,  # Saved file name.
     content_type=None,  # File type.
-    file_size_bytes=None,  # File size.
-    sha256_checksum=None,  # Checksum.
     error_message=None,  # Skip or failure reason.
-    pdf_data=None,  # PDF bytes.
+    file_path=None,  # Path of the PDF inside PDFs/.
 ):  # End of the parameters.
     if status in SKIP_REASONS:  # Is this link being skipped?
         if not error_message:  # Was no reason given?
@@ -670,31 +1087,39 @@ def save_document(  # The single insert or update path, so every skip gets logge
         logger.info(
             "Skipping %s, recording %s: %s", document_url, status.name, error_message
         )  # Log every new skip.
-    connection.execute(  # Run one statement.
-        "INSERT INTO documents (extracted_url, resolved_pdf_url, normalized_filename, "  # Columns for address and name.
-        "content_type, file_size_bytes, sha256_checksum, download_status, error_message, "  # Columns for file details and state.
-        "updated_at, pdf_data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "  # Remaining columns and placeholders.
+    changed = connection.execute(  # Run one statement.
+        "INSERT INTO documents (extracted_url, resolved_pdf_url, normalized_filename, file_path, "  # Columns for address, name and path.
+        "content_type, download_status, error_message, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "  # Remaining columns and placeholders.
         "ON CONFLICT(extracted_url) DO UPDATE SET "  # Update a known link.
         "resolved_pdf_url = excluded.resolved_pdf_url, "  # New final address.
-        "normalized_filename = excluded.normalized_filename, "  # New file name.
-        "content_type = excluded.content_type, file_size_bytes = excluded.file_size_bytes, "  # New type and size.
-        "sha256_checksum = excluded.sha256_checksum, "  # New checksum.
+        "normalized_filename = excluded.normalized_filename, file_path = excluded.file_path, "  # New file name and path.
+        "content_type = excluded.content_type, "  # New type.
         "download_status = excluded.download_status, "  # New state.
-        "error_message = excluded.error_message, updated_at = excluded.updated_at, "  # New reason and time.
-        "pdf_data = COALESCE(excluded.pdf_data, documents.pdf_data)",  # Keep existing PDF bytes if none are supplied.
+        "error_message = excluded.error_message, updated_at = excluded.updated_at "  # New reason and time.
+        "WHERE documents.resolved_pdf_url IS NOT excluded.resolved_pdf_url "  # Only rewrite a row that really differs.
+        "OR documents.normalized_filename IS NOT excluded.normalized_filename "
+        "OR documents.file_path IS NOT excluded.file_path "
+        "OR documents.content_type IS NOT excluded.content_type "
+        "OR documents.download_status IS NOT excluded.download_status "
+        "OR documents.error_message IS NOT excluded.error_message "
+        f"OR excluded.download_status IN ({int(DownloadStatus.FAILED)}, {int(DownloadStatus.SKIPPED_UNAVAILABLE)})",  # Failures and unavailable links restart their retry clock.
         (  # Values in column order.
             compact_url(document_url),  # Shortened original link.
             compact_url(resolved_pdf_url),  # Shortened final address.
             normalized_filename,  # File name.
+            file_path,  # Path inside PDFs/.
             content_type,  # File type.
-            file_size_bytes,  # File size.
-            sha256_checksum,  # Checksum.
             status,  # State.
             (error_message or "")[:MAXIMUM_ERROR_LENGTH] or None,  # Shortened reason.
             int(time.time()),  # Current time.
-            pdf_data,  # PDF bytes.
         ),  # End of the values.
-    )  # End of the statement.
+    ).rowcount  # Zero when an identical record already exists.
+    logger.debug(
+        "Document record for %s (%s): %s",
+        document_url,
+        DownloadStatus(status).name,
+        "saved" if changed else "unchanged, existing record kept",
+    )  # Record the outcome.
 
 
 def save_combination(
@@ -730,17 +1155,30 @@ def is_valid_pdf_bytes(data):  # Checks that bytes form a complete PDF.
     )  # Requires the header and end marker.
 
 
-def saved_file_matches(row):  # Guards against truncated or corrupted stored copies.
-    if row is None or not row["pdf_data"]:  # Is there no data?
-        return False  # Not saved.
-    data = row["pdf_data"]  # The stored bytes.
-    if not is_valid_pdf_bytes(data) or row["file_size_bytes"] != len(
-        data
-    ):  # Check structure and size.
-        return False  # Damaged.
-    return (
-        hashlib.sha256(data).digest() == row["sha256_checksum"]
-    )  # The checksum must match.
+def stored_file_for(
+    row,
+):  # The file in PDFs/ that a database row refers to, if it exists.
+    if row is None or not row["normalized_filename"]:  # No file recorded.
+        return None  # Nothing to find.
+    candidates = []  # Places to look.
+    if row["file_path"]:  # Is a path recorded?
+        candidates.append(LOCAL_PDF_DIRECTORY / row["file_path"])  # Try it first.
+    candidates.append(
+        local_file_for([row["normalized_filename"]])
+    )  # Then search by name.
+    for path in candidates:  # Each candidate.
+        try:  # The file system may fail.
+            if (
+                path is not None and path.is_file() and path.stat().st_size > 0
+            ):  # Usable?
+                return path  # Found.
+        except OSError:  # Unreadable.
+            logger.debug("Could not inspect %s", path, exc_info=True)  # Record it.
+    return None  # Missing.
+
+
+def has_stored_file(row):  # Guards against references to files that are gone.
+    return stored_file_for(row) is not None  # True when the file exists.
 
 
 def build_normalized_filename(
@@ -775,14 +1213,14 @@ def revision_rank(path):  # TI revisions run a, b, ... z, aa, so compare length 
     return len(revision), revision  # Longer and later letters are newer.
 
 
-def build_indexes(connection):  # Maps file names to the rows holding them.
+def build_indexes(connection):  # Maps file names to the rows referencing them.
     logger.info(
         "Building the filename index from %s", DATABASE_PATH
     )  # Report the start.
     DATABASE_INDEX.clear()  # Empty the index.
     for row in connection.execute(  # Each saved document.
         "SELECT document_id, normalized_filename FROM documents WHERE download_status = ? "  # Downloaded rows.
-        "AND pdf_data IS NOT NULL AND normalized_filename IS NOT NULL",  # Only rows that hold bytes.
+        "AND normalized_filename IS NOT NULL",  # Only rows that name a file.
         (DownloadStatus.DOWNLOADED,),  # Downloaded state.
     ):  # Start of the loop body.
         for key in index_keys(
@@ -826,6 +1264,15 @@ def has_newer_revision(
         ):  # Same document, later revision.
             return True  # The given file is outdated.
     return False  # This is the newest one.
+
+
+def local_copy_exists_for_url(
+    url,
+):  # True if PDFs/ holds this address's file or a newer revision.
+    name = build_normalized_filename(url)  # Its file name.
+    return local_file_for([name]) is not None or has_newer_revision(
+        name
+    )  # Present or superseded.
 
 
 def find_local_pdfs():  # All local PDFs live in PDFs/, so nothing else is searched.
@@ -903,6 +1350,9 @@ def write_local_copy(
                 return False  # Keep the existing file.
             os.rename(partial, target)  # Move it into place.
         index_local_file(target)  # Later links can see it.
+        logger.info(
+            "Stored PDF %s (%d bytes) at %s", filename, len(data), target
+        )  # Report success.
         return True  # Written.
     except OSError as error:  # For example, a full disk.
         logger.error(
@@ -912,7 +1362,7 @@ def write_local_copy(
             type(error).__name__,
             error,
         )  # Explain the failure.
-        return False  # The database still holds the bytes.
+        return False  # Nothing was written.
     finally:  # Also runs after an interruption.
         if partial is not None:  # Was a temporary file made?
             partial.unlink(missing_ok=True)  # Remove it.
@@ -920,34 +1370,68 @@ def write_local_copy(
 
 def store_pdf(
     connection, document_url, resolved_url, data
-):  # Saves a downloaded PDF to the database and PDFs/.
-    checksum = hashlib.sha256(data).digest()  # Fingerprint of the bytes.
+):  # Saves a downloaded PDF to PDFs/ and records only a reference in the database.
     filename = build_normalized_filename(
         resolved_url
     )  # Depends only on the address, so every system agrees.
     logger.info(
-        "Saving PDF %s (%d bytes) from %s to the database",
+        "Saving PDF %s (%d bytes) from %s to %s",
         filename,
         len(data),
         resolved_url,
+        LOCAL_PDF_DIRECTORY,
     )  # Report the attempt.
+    write_local_copy(
+        filename, data
+    )  # Creates the file unless it exists; never overwrites.
+    existing = local_file_for([filename])  # The file now on disk.
+    if existing is None:  # Not written and not present.
+        if has_newer_revision(filename):  # A later revision replaces it.
+            with transaction(connection):  # Record the link.
+                save_document(
+                    connection,
+                    document_url,
+                    DownloadStatus.SKIPPED_DUPLICATE,
+                    resolved_url,
+                    error_message=f"newer revision of {filename} already in PDFs/",
+                )  # Save and log it.
+            return DownloadStatus.SKIPPED_DUPLICATE  # Nothing stored.
+        raise OSError(
+            f"{filename} could not be written to {LOCAL_PDF_DIRECTORY}"
+        )  # The download will be retried.
+    try:  # The reference is relative to PDFs/, so the database can move.
+        relative = existing.relative_to(
+            LOCAL_PDF_DIRECTORY
+        ).as_posix()  # Path inside PDFs/.
+    except ValueError:  # Unexpected location.
+        relative = existing.name  # Fall back to the name.
     with transaction(connection):  # Save as one change.
         connection.execute(  # Drop an unverified import of the same file.
             "DELETE FROM documents WHERE extracted_url LIKE 'local:%' AND extracted_url != ? "  # Import rows only.
-            "AND (sha256_checksum = ? OR normalized_filename = ?)",  # Same bytes or same name.
-            (compact_url(document_url), checksum, filename),  # Values.
+            "AND normalized_filename = ?",  # Same name.
+            (compact_url(document_url), filename),  # Values.
         )  # End of the delete.
-        connection.execute(  # Another link holding this name is the same document.
+        demoted = connection.execute(  # Another link for the same file is a duplicate.
             "UPDATE documents SET download_status = ?, resolved_pdf_url = ?, normalized_filename = NULL, "  # Turn it into a duplicate.
-            "pdf_data = NULL, error_message = ? WHERE normalized_filename = ? AND extracted_url != ?",  # Keep one copy of the bytes.
+            "file_path = NULL, error_message = ? "  # Keep one reference to the file.
+            "WHERE (normalized_filename = ? OR (resolved_pdf_url = ? AND download_status = ?)) "  # Same name or address.
+            "AND extracted_url != ?",  # Not this link.
             (
                 DownloadStatus.SKIPPED_DUPLICATE,
                 compact_url(resolved_url),
                 f"duplicate of {filename}",
                 filename,
+                compact_url(resolved_url),
+                DownloadStatus.DOWNLOADED,
                 compact_url(document_url),
             ),  # Values.
-        )  # End of the update.
+        ).rowcount  # Rows changed.
+        if demoted:  # Report duplicate handling.
+            logger.info(
+                "Duplicate detection: %d other record(s) for %s recorded as duplicates",
+                demoted,
+                filename,
+            )  # Report it.
         save_document(  # Write the document row.
             connection,
             document_url,
@@ -955,78 +1439,101 @@ def store_pdf(
             resolved_url,  # Link, state and address.
             filename,
             "application/pdf",
-            len(data),
-            checksum,
-            pdf_data=data,  # File details and bytes.
+            file_path=relative,  # File details and reference.
         )  # End of the write.
     row = find_document(
         connection, "extracted_url", compact_url(document_url)
     )  # Read the saved row back.
     for key in index_keys(filename):  # Each name for the file.
         DATABASE_INDEX[key] = row["document_id"]  # Later links can match it.
-    if write_local_copy(filename, data):  # Only creates a missing file.
-        logger.info(
-            "Successfully stored %s (%d bytes) in the database and at %s",
-            filename,
-            len(data),
-            LOCAL_PDF_DIRECTORY / filename,
-        )  # Report success.
-    else:  # The folder was left unchanged.
-        logger.warning(
-            "Stored %s (%d bytes) in the database only; no file was written to PDFs/",
-            filename,
-            len(data),
-        )  # Explain the outcome.
+    logger.info(
+        "Recorded %s in the database as record %d (file %s, source %s)",
+        filename,
+        row["document_id"],
+        relative,
+        resolved_url,
+    )  # Report success.
+    return DownloadStatus.DOWNLOADED  # Saved.
 
 
-def read_local_pdf(path):  # Runs in a worker thread, so it must not touch the database.
+def check_local_pdf(
+    path,
+):  # Runs in a worker thread, so it must not touch the database.
     try:  # Reading may fail.
-        data = path.read_bytes()  # Read the file.
+        with path.open("rb") as stream:  # Only the ends of the file are needed.
+            head = stream.read(5)  # Header.
+            size = stream.seek(0, os.SEEK_END)  # File size.
+            stream.seek(max(0, size - 65_536))  # Near the end.
+            tail = stream.read()  # End marker area.
     except OSError as error:  # Read error.
-        return (
-            path,
-            None,
-            None,
-            f"cannot read: {error}",
-        )  # Report it to the main thread.
-    if not is_valid_pdf_bytes(data):  # Is the file broken?
-        return path, None, None, "invalid PDF"  # Report it to the main thread.
-    return path, data, hashlib.sha256(data).digest(), None  # Bytes and fingerprint.
+        return path, f"cannot read: {error}"  # Report it to the main thread.
+    if not (head.startswith(b"%PDF-") and b"%%EOF" in tail):  # Is the file broken?
+        return path, "invalid PDF"  # Report it to the main thread.
+    return path, None  # Usable.
 
 
-def import_file(
-    connection, path, data, checksum
-):  # Stores one new or changed file; main thread only.
-    name = build_normalized_filename(path.name)  # Its database name.
-    owner = find_document(
-        connection, "normalized_filename", name
-    )  # A row with an earlier version.
-    url = (
-        expand_url(owner["extracted_url"])
-        if owner is not None
-        else f"local:{path.name}"
-    )  # Link or import marker.
-    resolved = (
-        expand_url(owner["resolved_pdf_url"])
-        if owner is not None and owner["resolved_pdf_url"]
-        else None
-    )  # Known address.
-    save_document(  # Store the file, to be checked online.
-        connection,
-        url,
-        DownloadStatus.DOWNLOADED,
-        resolved,
-        name,  # Link, state, address and name.
-        "application/pdf",
-        len(data),
-        checksum,
-        pdf_data=data,  # File details and bytes.
-    )  # End of the write.
+def reset_rows_with_missing_files(
+    connection,
+):  # Database references to vanished files are repaired.
+    rows = connection.execute(
+        "SELECT * FROM documents WHERE download_status = ?",
+        (DownloadStatus.DOWNLOADED,),
+    ).fetchall()  # Downloaded rows.
+    missing = []  # Rows whose file is gone.
+    for number, row in enumerate(rows, start=1):  # Check each reference.
+        if not has_stored_file(row):  # File missing?
+            missing.append(row)  # Remember it.
+        if number % PROGRESS_INTERVAL == 0:  # Thousands of rows take a while.
+            logger.info(
+                "Reference check in progress: %d database records verified", number
+            )  # Keeps the watchdog satisfied.
+    with transaction(connection):  # Repair as one change.
+        for row in missing:  # Each broken reference.
+            logger.warning(
+                "File %s for database record %d (%s) is missing from %s; it will be downloaded again",
+                row["normalized_filename"],
+                row["document_id"],
+                expand_url(row["extracted_url"]),
+                LOCAL_PDF_DIRECTORY,
+            )  # Report it.
+            connection.execute(  # Reopen the searches that listed it.
+                "UPDATE combination_runs SET status = ? WHERE (root_family_id, doc_category_id) IN "  # Mark searches.
+                "(SELECT root_family_id, doc_category_id FROM document_categories_map WHERE document_id = ? "  # For this document.
+                "OR document_id IN (SELECT document_id FROM documents WHERE download_status = ? AND resolved_pdf_url = ?))",  # And its duplicates.
+                (
+                    CombinationStatus.FAILED,
+                    row["document_id"],
+                    DownloadStatus.SKIPPED_DUPLICATE,
+                    row["resolved_pdf_url"],
+                ),  # The values.
+            )  # End of the update.
+            if row["extracted_url"].startswith(
+                "local:"
+            ):  # An import marker has nothing to download.
+                connection.execute(
+                    "DELETE FROM documents WHERE document_id = ?", (row["document_id"],)
+                )  # Remove it.
+            else:  # A real link.
+                connection.execute(
+                    "UPDATE documents SET download_status = ?, normalized_filename = NULL, file_path = NULL, "
+                    "error_message = ?, updated_at = ? WHERE document_id = ?",
+                    (
+                        DownloadStatus.DISCOVERED,
+                        "local file missing; will be downloaded again",
+                        int(time.time()),
+                        row["document_id"],
+                    ),
+                )  # Make it downloadable again.
+    logger.info(
+        "Reference check finished: %d of %d database records point to missing files",
+        len(missing),
+        len(rows),
+    )  # Report the count.
 
 
 def sync_local_folder(
     connection, run_state
-):  # Imports PDFs/ first, because it carries the other systems' work.
+):  # References PDFs/ first, because it carries the other systems' work.
     LOCAL_INDEX.clear()  # Rebuild the list of existing files.
     paths = find_local_pdfs()  # Every local PDF, in any folder.
     for path in paths:  # Index before anything can request a download.
@@ -1034,11 +1541,12 @@ def sync_local_folder(
             path
         )  # Invalid files count too, because they must not be replaced.
     known = {
-        row[0]
+        row["normalized_filename"]: (row["document_id"], row["file_path"])
         for row in connection.execute(
-            "SELECT sha256_checksum FROM documents WHERE pdf_data IS NOT NULL"
+            "SELECT document_id, normalized_filename, file_path FROM documents WHERE normalized_filename IS NOT NULL"
         )
     }  # Loaded once, so no per-file table scan.
+    claimed = set()  # File names handled during this import.
     logger.info(
         "Starting import of %d files from %s with %d workers",
         len(paths),
@@ -1050,12 +1558,12 @@ def sync_local_folder(
     ) as pool:  # All workers finish before scraping starts.
         for start in range(0, len(paths), IMPORT_BATCH_SIZE):  # One batch at a time.
             results = list(
-                pool.map(read_local_pdf, paths[start : start + IMPORT_BATCH_SIZE])
-            )  # Read and hash in parallel.
+                pool.map(check_local_pdf, paths[start : start + IMPORT_BATCH_SIZE])
+            )  # Check files in parallel.
             with transaction(
                 connection
             ):  # One commit per batch is far faster than one per file.
-                for number, (path, data, checksum, problem) in enumerate(
+                for number, (path, problem) in enumerate(
                     results, start=start + 1
                 ):  # Write one at a time.
                     logger.info(
@@ -1068,27 +1576,48 @@ def sync_local_folder(
                             problem,
                         )  # Explain the fix.
                         continue  # Next file.
-                    outcome = "already in the database"  # Default result.
-                    if checksum not in known:  # New or changed?
+                    name = build_normalized_filename(path.name)  # Its database name.
+                    relative = path.relative_to(
+                        LOCAL_PDF_DIRECTORY
+                    ).as_posix()  # Path inside PDFs/.
+                    if name in claimed:  # Same name in another folder?
+                        outcome = "ignored: another file with the same name was already handled"  # Keep one reference.
+                    elif name in known:  # Already referenced?
+                        document_id, saved_path = known[name]  # Its record.
+                        if saved_path != relative:  # Reference outdated?
+                            connection.execute(
+                                "UPDATE documents SET file_path = ? WHERE document_id = ?",
+                                (relative, document_id),
+                            )  # Only the path changes.
+                            outcome = "already in the database; file path reference updated"  # Report it.
+                        else:  # Nothing to change.
+                            outcome = "already in the database"  # Report it.
+                    else:  # New file.
                         try:  # The write may fail.
-                            import_file(connection, path, data, checksum)  # Store it.
+                            save_document(
+                                connection,
+                                f"local:{path.name}",
+                                DownloadStatus.DOWNLOADED,
+                                None,
+                                name,
+                                "application/pdf",
+                                file_path=relative,
+                            )  # Reference it.
                         except sqlite3.Error as error:  # Database problem.
                             logger.error(
-                                "Failed to import %s (%d bytes) into %s: %s: %s",
+                                "Failed to record %s in %s: %s: %s",
                                 path,
-                                len(data),
                                 DATABASE_PATH,
                                 type(error).__name__,
                                 error,
                             )  # Explain it.
                             raise  # The batch is rolled back.
-                        known.add(checksum)  # Identical files are stored once.
                         run_state["local_hits"] += 1  # Count the import.
                         outcome = "imported into the database"  # New result.
+                    claimed.add(name)  # Handled.
                     logger.info(
-                        "Skipping download: %s already exists locally (%d bytes, %s). Existing file remains unchanged",
+                        "Skipping download: %s already exists locally (%s). Existing file remains unchanged",
                         path.name,
-                        len(data),
                         outcome,
                     )  # Report it.
             done = start + len(results)  # Files handled so far.
@@ -1099,36 +1628,15 @@ def sync_local_folder(
                     len(paths),
                     run_state["local_hits"],
                 )  # Show progress.
-    rows = connection.execute(  # Names only; loading every PDF at once would exhaust memory.
-        "SELECT document_id, normalized_filename FROM documents WHERE download_status = ? AND normalized_filename IS NOT NULL",  # Stored copies.
-        (DownloadStatus.DOWNLOADED,),  # Downloaded state.
-    ).fetchall()  # A small list.
-    for document_id, name in rows:  # Restore files the database holds but PDFs/ lacks.
-        if local_file_for([name]) is None:  # Not found in any folder or letter case?
-            row = find_document(
-                connection, "document_id", document_id
-            )  # Load just this PDF.
-            if saved_file_matches(row):  # Intact?
-                logger.info(
-                    "Local file missing: %s. Restoring it from the database, without downloading",
-                    name,
-                )  # Report it.
-                if write_local_copy(name, row["pdf_data"]):  # Skips replaced revisions.
-                    logger.info(
-                        "Restored %s from the database", name
-                    )  # Report success.
-            else:  # The stored copy is damaged.
-                logger.warning(
-                    "Cannot restore %s: database record %d is damaged; it will be downloaded again",
-                    name,
-                    document_id,
-                )  # Explain it.
+    reset_rows_with_missing_files(
+        connection
+    )  # Repair references to files that are gone.
 
 
 def link_to_stored_copy(
     connection, document_url, keys, resolved_url=None
 ):  # Avoids storing one PDF twice.
-    """Record a duplicate if SQLite already holds this PDF under another link."""  # Describes the function.
+    """Record a duplicate if the database already references this PDF under another link."""  # Describes the function.
     owners = []  # Possible stored copies.
     if resolved_url:  # Is the final address known?
         owners += connection.execute(  # Search by that address.
@@ -1148,9 +1656,15 @@ def link_to_stored_copy(
             owner is None  # Nothing found.
             or owner["extracted_url"] == compact_url(document_url)  # This same link.
             or not owner["resolved_pdf_url"]  # Missing address.
-            or not saved_file_matches(owner)  # Damaged data.
+            or not has_stored_file(owner)  # The referenced file is gone.
         ):  # End of the test.
             continue  # Try the next one.
+        logger.info(
+            "Duplicate detected: %s matches record %d (%s)",
+            document_url,
+            owner["document_id"],
+            owner["normalized_filename"],
+        )  # Report it.
         save_document(  # Record this link as a duplicate, which also logs it.
             connection,  # Open database.
             document_url,  # Skipped link.
@@ -1382,10 +1896,9 @@ def fetch_document(
     final_url, data = download_pdf(page, document_url)  # Get the newest copy.
     if link_to_stored_copy(
         connection, document_url, [name_stem(final_url)], final_url
-    ):  # Stored and recently checked?
+    ):  # Already referenced by another link?
         return DownloadStatus.SKIPPED_DUPLICATE  # Recorded as duplicate.
-    store_pdf(connection, document_url, final_url, data)  # New, so save it.
-    return DownloadStatus.DOWNLOADED  # Saved.
+    return store_pdf(connection, document_url, final_url, data)  # New, so save it.
 
 
 def is_already_handled(
@@ -1401,8 +1914,12 @@ def is_already_handled(
             row["updated_at"], REFRESH_AFTER_DAYS
         )  # Retry only after the refresh period.
     if status == DownloadStatus.DOWNLOADED:  # Downloaded?
-        return saved_file_matches(row)  # The stored bytes must be intact.
+        return has_stored_file(row)  # The referenced file must exist.
     if status == DownloadStatus.SKIPPED_DUPLICATE:  # Duplicate?
+        if row["resolved_pdf_url"] and local_copy_exists_for_url(
+            expand_url(row["resolved_pdf_url"])
+        ):  # The file (or a newer revision) is in PDFs/.
+            return True  # Nothing to fetch.
         owners = connection.execute(  # Find the original.
             "SELECT * FROM documents WHERE resolved_pdf_url = ? AND download_status = ?",  # Rows with the same address.
             (
@@ -1411,8 +1928,8 @@ def is_already_handled(
             ),  # Only downloaded ones.
         ).fetchall()  # Take every match.
         return any(
-            saved_file_matches(owner) for owner in owners
-        )  # The original must still be intact.
+            has_stored_file(owner) for owner in owners
+        )  # The original's file must still exist.
     return False  # Otherwise process it.
 
 
@@ -1484,7 +2001,7 @@ def process_document(
                 document_url,
                 found.path.name,
             )  # Report it.
-            if not saved_file_matches(
+            if not has_stored_file(
                 row
             ):  # Remember the target so the next run makes no request.
                 save_document(
@@ -1513,7 +2030,7 @@ def process_document(
                 if "not a PDF" in str(reason)
                 else DownloadStatus.SKIPPED_UNAVAILABLE
             )  # Choose the skip state.
-            if saved_file_matches(row):  # Is a good copy already stored?
+            if has_stored_file(row):  # Is a good copy already stored?
                 logger.warning(
                     "Keeping the stored copy of %s; the new request failed: %s",
                     document_url,
@@ -1534,7 +2051,7 @@ def process_document(
     run_state["failed_urls"].add(document_url)  # Remember the failed link.
     run_state["failures"] += 1  # Count the failure.
     run_state["consecutive_failures"] += 1  # Extend the failure streak.
-    if not saved_file_matches(row):  # Never overwrite a good stored copy.
+    if not has_stored_file(row):  # Never overwrite a good stored copy.
         save_document(
             connection, document_url, DownloadStatus.FAILED, error_message=error_message
         )  # Record the failure.
@@ -1996,32 +2513,6 @@ def process_combination(
         status.name,
         len(urls),
     )  # Report it.
-
-
-def reopen_combinations_with_missing_files(
-    connection,
-):  # Damaged copies are fetched again.
-    rows = connection.execute(
-        "SELECT * FROM documents WHERE download_status = ?",
-        (DownloadStatus.DOWNLOADED,),
-    )  # Downloaded rows.
-    ids = []  # Damaged documents.
-    for number, row in enumerate(rows, start=1):  # Read one PDF at a time.
-        if not saved_file_matches(row):  # Damaged?
-            ids.append(row["document_id"])  # Remember it.
-        if number % PROGRESS_INTERVAL == 0:  # Thousands of files take a while.
-            logger.info(
-                "Integrity check in progress: %d stored PDFs verified", number
-            )  # Keeps the watchdog satisfied.
-    for document_id in ids:  # Each bad document.
-        connection.execute(  # Update its searches.
-            "UPDATE combination_runs SET status = ? WHERE (root_family_id, doc_category_id) IN "  # Mark searches.
-            "(SELECT root_family_id, doc_category_id FROM document_categories_map WHERE document_id = ?)",  # For this document.
-            (CombinationStatus.FAILED, document_id),  # The values.
-        )  # End of the update.
-    logger.info(
-        "Integrity check finished: %d damaged or missing database copies", len(ids)
-    )  # Report the count.
 
 
 def run_catalog(session, connection, run_state):  # Walks every group and type.
@@ -2489,8 +2980,10 @@ def read_arguments():  # Reads which scraper to run.
 
 
 def main():  # Program entry point.
+    global ACTIVITY_HANDLER  # Shared with the watchdog helpers.
     scraper = read_arguments()  # Check the arguments before starting anything.
     handler = ActivityHandler()  # Create the console handler.
+    ACTIVITY_HANDLER = handler  # Let the 2FA prompt pause the stall watchdog.
     handler.setFormatter(
         RedactingFormatter("%(asctime)s - %(levelname)s - %(funcName)s - %(message)s")
     )  # Attach the redacting formatter.
@@ -2510,7 +3003,7 @@ def main():  # Program entry point.
         "consecutive_failures": 0,  # Current failure streak.
         "failed_urls": set(),  # Links that failed.
         "incomplete": [],  # Gaps in search results.
-        "local_hits": 0,  # PDFs imported from disk.
+        "local_hits": 0,  # PDFs newly referenced from disk.
         "catalog_pages": 0,  # Product grid pages read.
         "catalog_duplicates": 0,  # Repeated catalog addresses.
         "local_skips": 0,  # Downloads avoided because the file exists.
@@ -2522,12 +3015,11 @@ def main():  # Program entry point.
         1,
     )  # Browser, database and default exit code.
     try:  # Cleanup is guaranteed.
-        connection = open_database()  # Open the database.
-        reopen_combinations_with_missing_files(connection)  # Repair progress records.
+        connection = open_database()  # Open (and if needed migrate) the database.
         sync_local_folder(
             connection, run_state
         )  # Step 1: bring the local cache in line with PDFs/.
-        build_indexes(connection)  # Index the stored files.
+        build_indexes(connection)  # Index the referenced files.
         if scraper in (
             "all",
             "technical-documents",
@@ -2568,7 +3060,7 @@ def main():  # Program entry point.
                 "Incomplete search results: %s", message
             )  # Remind the person.
         logger.info(  # Print the summary.
-            "Run finished: %d failures, %d files imported, %d skipped as already local, %d downloaded, exit code %d",  # Summary layout.
+            "Run finished: %d failures, %d files newly referenced, %d skipped as already local, %d downloaded, exit code %d",  # Summary layout.
             run_state["failures"],  # Failure count.
             run_state["local_hits"],  # Import count.
             run_state["local_skips"],  # Existing files not downloaded.
