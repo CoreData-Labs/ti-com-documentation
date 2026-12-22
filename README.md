@@ -2200,7 +2200,7 @@ Follow these steps to clone the archive and run the collector headlessly on a se
 sudo apt-get install bash git ghostscript coreutils util-linux findutils grep sed gawk psmisc openssh-client ca-certificates python3 python3-pip python3-venv python3-lxml python3-psutil iputils-ping xvfb nodejs qpdf -y
 
 # Clone the repository
-git clone --depth 1 https://github.com/PrajwalKoirala638/ti-com-documentation
+git clone --depth 1 https://github.com/CoreData-Labs/ti-com-documentation
 
 # Enter the folder
 cd ti-com-documentation
