@@ -147,6 +147,7 @@ RESTART_COUNT_VARIABLE = (
 )
 
 LOCAL_INDEX: dict[str, Path] = {}  # Name key to a file that exists in PDFs/.
+LATEST_REVISIONS: dict[str, tuple] = {}  # Newest local revision.
 DATABASE_INDEX: dict[str, int] = {}  # Name key to the database row referencing the PDF.
 ACTIVITY_HANDLER = None  # Console handler, shared so the watchdog can be paused.
 LITERATURE_REVISION = re.compile(
@@ -381,32 +382,27 @@ class BrowserSession:  # Owns the browser and its single tab.
                     "Popup tab was already closed", exc_info=True
                 )  # Record the detail.
 
-    def get_page(
-        self,
-    ):  # Starts and signs in lazily, so runs with nothing to fetch never open a browser.
-        if self.context is not None and not self.is_alive:  # Did the browser die?
-            self.close()  # Release the dead browser.
-        if self.context is None:  # Is there no browser?
-            self.launch()  # Start one.
-        if self.page is None or self.page.is_closed():  # Is there no usable tab?
-            open_pages = [
-                tab for tab in self.context.pages if not tab.is_closed()
-            ]  # List tabs that are still open.
-            self.page = (
-                open_pages[0] if open_pages else self.context.new_page()
-            )  # Reuse a tab or create one.
-        for extra in list(self.context.pages):  # Look at every tab.
-            if extra is not self.page:  # Is it an extra tab?
-                extra.close()  # Close it.
-        if not self.logged_in:  # Is login still needed?
-            self.logged_in = True  # login_to_ti calls get_page itself.
-            try:  # Attempt the login.
-                login_to_ti(self)  # Sign in to TI.
-            except BaseException:  # The login failed or was interrupted.
-                self.logged_in = False  # Allow another attempt later.
-                raise  # Pass the error on.
-            return self.get_page()  # Fetch the tab again after login.
-        return self.page  # Give the tab to the caller.
+    def get_page(self):  # Starts and signs in lazily.
+        if self.context is not None and not self.is_alive:
+            self.close()
+        if self.context is None:
+            self.launch()
+        if self.page is None or self.page.is_closed():
+            self.page = None  # Otherwise the popup handler closes the new tab.
+            open_pages = [tab for tab in self.context.pages if not tab.is_closed()]
+            self.page = open_pages[0] if open_pages else self.context.new_page()
+        for extra in list(self.context.pages):
+            if extra is not self.page:
+                extra.close()
+        if not self.logged_in and not getattr(self, "signing_in", False):
+            self.signing_in = True  # login_to_ti calls get_page itself.
+            try:
+                login_to_ti(self)
+                self.logged_in = True
+            finally:
+                self.signing_in = False
+            return self.get_page()
+        return self.page
 
     def discard_page(
         self, reason
@@ -433,13 +429,14 @@ class BrowserSession:  # Owns the browser and its single tab.
             self.close()  # Shut down so it can restart later.
 
     def close(self):  # Releases the browser.
-        if self.launcher is not None:  # Was it started?
-            try:  # It may already be dead.
-                self.launcher.__exit__(None, None, None)  # Close browser and driver.
-            except Exception:  # Shutdown failed.
+        if self.launcher is not None:
+            try:
+                self.launcher.__exit__(None, None, None)
+            except Exception:
                 logger.warning("Browser shutdown failed; continuing", exc_info=True)
-        self.launcher = self.context = self.page = None  # Forget all objects.
-        self.is_alive = False  # The browser is not running.
+        self.launcher = self.context = self.page = None
+        self.is_alive = False
+        self.logged_in = False  # A new browser must check the session again.
 
 
 def wait_for_network():  # Waits for the network to return.
@@ -512,18 +509,26 @@ def read_remaining_attempts(
     return int(match.group(1)) if match else None  # Number or unknown.
 
 
-def click_ti_button(page, host_selector):  # Clicks a ti-button through its Shadow DOM.
-    host = page.locator(host_selector).first  # The custom element.
-    inner = host.locator("button").first  # Locators pierce open shadow roots.
-    try:  # Prefer the real button inside the component.
-        inner.click(timeout=10_000)  # Click it.
-    except PlaywrightError as error:  # The inner button could not be clicked.
-        logger.warning(
-            "Clicking the inner button of %s failed (%s); clicking the custom element instead",
-            host_selector,
-            type(error).__name__,
-        )  # Report the fallback.
-        host.click(timeout=10_000)  # Click the outer element.
+def ti_click(locator, timeout=10_000):
+    """Click once, ignoring the library's false "missed" report on ti-button."""
+    try:
+        locator.click(timeout=timeout)
+    except PlaywrightError as error:
+        message = str(error)
+        delivered = all(
+            f"{event} landed on button.ti-button-content" in message
+            for event in ("mousedown", "mouseup")
+        )
+        if not delivered:
+            raise
+        # The press and release both reached TI's button, so never click again.
+        logger.info("Click reached the button inside ti-button; continuing")
+
+
+def click_ti_button(page, host_selector):
+    host = page.locator(host_selector).first
+    inner = host.locator("button").first
+    ti_click(inner if inner.count() else host)
 
 
 def wait_until_verify_enabled(
@@ -706,99 +711,75 @@ def complete_email_two_factor(
 
 
 def login_to_ti(session):  # Signs in to the myTI account.
-    for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):  # Limited number of attempts.
-        try:  # A step may fail.
+    username_css = '#username, input[name="pf.username"]'
+    password_css = '#password-input, input[name="password"]'
+    for attempt_number in range(1, MAXIMUM_ATTEMPTS + 1):
+        try:
             logger.info(
-                "Signing in to myTI, attempt %d of %d, starting at %s",
-                attempt_number,
-                MAXIMUM_ATTEMPTS,
-                TI_HOME_URL,
-            )  # Report the attempt.
-            page = session.get_page()  # Get the working tab.
-            page.goto(
-                TI_HOME_URL, wait_until="domcontentloaded"
-            )  # Open the TI home page.
-            page.wait_for_load_state("load")  # Let the page finish loading.
-            if (
-                urlsplit(page.url).hostname != LOGIN_HOST
-            ):  # Are we outside the login portal?
-                link = page.locator(LOGIN_LINK_SELECTOR).first  # Find the login link.
-                try:  # It may not exist.
-                    link.wait_for(
-                        state="visible", timeout=10_000
-                    )  # Wait for the link to show.
-                except PlaywrightTimeoutError:  # No link appeared.
-                    logger.info(
-                        "No login link on %s; using the saved myTI session", page.url
-                    )  # Still signed in.
-                    return  # No login needed.
-                link.click()  # Open the login page.
-            page.wait_for_url(
-                f"**/{LOGIN_HOST}/**", timeout=45_000
-            )  # Wait to reach the login portal.
-            if not (MYTI_USERNAME and MYTI_PASSWORD):  # Are the credentials missing?
-                raise StopScraping(
-                    "Set MYTI_USERNAME and MYTI_PASSWORD"
-                )  # Stop with instructions.
+                "Signing in to myTI, attempt %d of %d", attempt_number, MAXIMUM_ATTEMPTS
+            )
+            page = session.get_page()
+            page.goto(TI_HOME_URL, wait_until="domcontentloaded")
+            page.wait_for_load_state("load")
+            if urlsplit(page.url).hostname != LOGIN_HOST:
+                link = page.locator(LOGIN_LINK_SELECTOR).first
+                try:
+                    link.wait_for(state="visible", timeout=10_000)
+                except PlaywrightTimeoutError:
+                    logger.info("No login link; using the saved myTI session")
+                    return
+                ti_click(link)
+            page.wait_for_url(f"**/{LOGIN_HOST}/**", timeout=45_000)
+            if not (MYTI_USERNAME and MYTI_PASSWORD):
+                raise StopScraping("Set MYTI_USERNAME and MYTI_PASSWORD")
 
-            username = page.locator(
-                '#username, input[name="pf.username"]'
-            ).first  # Find the email field.
-            if username.count() and username.is_visible():  # Is the email screen shown?
-                username.fill(MYTI_USERNAME)  # Type the email.
+            # Wait for the form to render before deciding which screen this is.
+            try:
                 page.locator(
-                    '#nextbutton, button[name="nextbutton"]'
-                ).first.click()  # Go to the password screen.
+                    f"{username_css}, {password_css}, {OTP_FIELD_SELECTOR} >> visible=true"
+                ).first.wait_for(state="visible", timeout=45_000)
+            except PlaywrightTimeoutError:
+                logger.info("No login field appeared; checking for a redirect")
 
-            try:  # The password screen may not appear.
-                password = page.locator(
-                    '#password-input, input[name="password"]'
-                ).first  # Find the password field.
-                password.wait_for(
-                    state="visible", timeout=15_000
-                )  # Wait until it shows.
-                password.fill(MYTI_PASSWORD)  # Type the password.
-                page.locator(
-                    '#loginbutton, button[name="loginbutton"]'
-                ).first.click()  # Submit the form.
-            except PlaywrightTimeoutError:  # No password screen.
-                logger.info(
-                    "Password field did not appear on the login page; checking for 2FA or a redirect"
-                )  # Continue.
+            username = page.locator(f"{username_css} >> visible=true")
+            if username.count():
+                username.first.fill(MYTI_USERNAME)
+                click_ti_button(page, '#nextbutton, button[name="nextbutton"]')
 
-            try:  # A 2FA code may be requested.
+            try:
+                password = page.locator(f"{password_css} >> visible=true").first
+                password.wait_for(state="visible", timeout=15_000)
+                password.fill(MYTI_PASSWORD)
+                click_ti_button(page, '#loginbutton, button[name="loginbutton"]')
+            except PlaywrightTimeoutError:
+                logger.info("Password field did not appear; checking for 2FA")
+
+            try:
                 page.locator(OTP_FIELD_SELECTOR).first.wait_for(
                     state="visible", timeout=12_000
-                )  # Wait for the code field.
-            except PlaywrightTimeoutError:  # No code was requested.
-                logger.info(
-                    "No 2FA prompt appeared; waiting for the redirect back to ti.com"
-                )  # Continue waiting.
-            else:  # The email verification page is showing.
-                complete_email_two_factor(page)  # Ask for the code in the terminal.
+                )
+            except PlaywrightTimeoutError:
+                logger.info("No 2FA prompt; waiting for the redirect to ti.com")
+            else:
+                complete_email_two_factor(page)
 
-            page.wait_for_function(  # Wait until the browser is back on TI.
-                "loginHost => location.hostname.endsWith('ti.com') && location.hostname !== loginHost",  # Condition checked inside the page.
-                arg=LOGIN_HOST,  # Login host passed to that condition.
-                timeout=TWO_FA_TIMEOUT_SECONDS * 1000,  # Allow time for the redirect.
-            )  # End of the wait.
-            page.wait_for_load_state("load")  # Let the page finish loading.
-            logger.info(
-                "myTI login completed successfully on attempt %d", attempt_number
-            )  # Report success.
-            return  # Done.
-        except StopScraping:  # Deliberate stop.
-            raise  # Do not retry it.
-        except Exception as error:  # Any other failure.
-            if attempt_number >= MAXIMUM_ATTEMPTS:  # Was this the last attempt?
-                logger.error(
-                    "myTI login failed after %d attempts: %s: %s",
-                    MAXIMUM_ATTEMPTS,
-                    type(error).__name__,
-                    error,
-                )  # Explain it.
-                raise  # Pass the error on.
-            recover(session, attempt_number, error)  # Repair and try again.
+            page.wait_for_function(
+                "loginHost => location.hostname.endsWith('ti.com') && location.hostname !== loginHost",
+                arg=LOGIN_HOST,
+                timeout=TWO_FA_TIMEOUT_SECONDS * 1000,
+            )
+            page.wait_for_load_state("load")
+            logger.info("myTI login completed successfully")
+            return
+        except StopScraping:
+            raise
+        except Exception as error:
+            if attempt_number >= MAXIMUM_ATTEMPTS:
+                # Stop here, or every caller would retry the whole login again.
+                raise StopScraping(
+                    f"myTI login failed after {MAXIMUM_ATTEMPTS} attempts: {error}"
+                ) from error
+            recover(session, attempt_number, error)
 
 
 # ----------------------------------------------------------------------------
@@ -1223,22 +1204,12 @@ def candidate_keys(document_url, row=None):  # Lists the names to search for a l
     )  # Normalize and remove repeats.
 
 
-def has_newer_revision(
-    filename,
-):  # True if PDFs/ already holds a later revision, perhaps pulled from another system.
-    match = LITERATURE_REVISION.fullmatch(
-        name_stem(filename)
-    )  # Only literature numbers carry revisions.
-    if not match:  # Other names have a single version.
-        return False  # Nothing can supersede it.
-    rank = revision_rank(Path(filename))  # Revision being considered.
-    for path in set(LOCAL_INDEX.values()):  # Compare with each known local file.
-        other = LITERATURE_REVISION.fullmatch(name_stem(path.name))  # Split its name.
-        if (
-            other and other.group(1) == match.group(1) and revision_rank(path) > rank
-        ):  # Same document, later revision.
-            return True  # The given file is outdated.
-    return False  # This is the newest one.
+def has_newer_revision(filename):
+    match = LITERATURE_REVISION.fullmatch(name_stem(filename))
+    if not match:
+        return False
+    latest = LATEST_REVISIONS.get(match.group(1))
+    return latest is not None and latest > revision_rank(Path(filename))
 
 
 def local_copy_exists_for_url(
@@ -1259,10 +1230,13 @@ def find_local_pdfs():  # All local PDFs live in PDFs/, so nothing else is searc
 
 
 def index_local_file(path):  # Remembers that a file exists.
-    for key in index_keys(
-        path.name
-    ):  # Exact name, plus the number without its revision.
-        LOCAL_INDEX.setdefault(key, path)  # The first match is enough.
+    for key in index_keys(path.name):
+        LOCAL_INDEX.setdefault(key, path)
+    match = LITERATURE_REVISION.fullmatch(name_stem(path.name))
+    if match:
+        rank = revision_rank(path)
+        if rank > LATEST_REVISIONS.get(match.group(1), (0, "")):
+            LATEST_REVISIONS[match.group(1)] = rank
 
 
 def local_file_for(
@@ -1541,7 +1515,7 @@ def sync_local_folder(
                 for number, (path, problem) in enumerate(
                     results, start=start + 1
                 ):  # Write one at a time.
-                    logger.info(
+                    logger.debug(
                         "Checking local file %d/%d: %s", number, len(paths), path.name
                     )  # Show progress.
                     if problem:  # Unusable file?
@@ -1590,7 +1564,7 @@ def sync_local_folder(
                         run_state["local_hits"] += 1  # Count the import.
                         outcome = "imported into the database"  # New result.
                     claimed.add(name)  # Handled.
-                    logger.info(
+                    logger.debug(
                         "Skipping download: %s already exists locally (%s). Existing file remains unchanged",
                         path.name,
                         outcome,
