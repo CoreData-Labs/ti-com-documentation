@@ -38,9 +38,9 @@ declare -ra OPTION_DEFINITIONS=( # Read-only array with one setting per entry, w
 	"GHOSTSCRIPT_TIMEOUT_SECONDS|21600|int1|Time limit for one PDF (or one chunk of a PDF)"                            # Maximum time Ghostscript may spend on one PDF, or on one chunk of a split PDF, before it is stopped
 	"PARALLEL_COMPRESSION_CHUNK_PAGES|25|int1|PDFs with more pages than this are split into blocks of this many pages" # Smaller (or equal) PDFs are compressed in one piece; the last block of a split PDF may be shorter
 	"MAX_PARALLEL_GS_PROCESSES|4|int1|Most Ghostscript processes allowed to run at the same time"                      # Upper limit for the worker pool; CPU cores and free memory can lower it further
-	"QPDF_TIMEOUT_SECONDS|600|int1|Time limit for one QPDF call (page count, split, merge, check)"                     # Maximum time for one QPDF command
-	"GIT_LOCAL_TIMEOUT_SECONDS|300|int1|Time limit for local git commands"                                             # Maximum time for local Git commands such as add and commit
-	"GIT_NETWORK_TIMEOUT_SECONDS|3600|int1|Time limit for git pull and push"                                           # Maximum time for one Git pull or push over the network
+	"QPDF_TIMEOUT_SECONDS|21600|int1|Time limit for one QPDF call (page count, split, merge, check)"                   # Maximum time for one QPDF command
+	"GIT_LOCAL_TIMEOUT_SECONDS|21600|int1|Time limit for local git commands"                                           # Maximum time for local Git commands such as add and commit
+	"GIT_NETWORK_TIMEOUT_SECONDS|21600|int1|Time limit for git pull and push"                                          # Maximum time for one Git pull or push over the network
 	"NETWORK_RETRY_DELAY_SECONDS|30|int1|Wait before the first network retry"                                          # Pause before the first retry after a network failure; later pauses double
 	"NETWORK_RETRY_MAX_DELAY_SECONDS|600|int1|Longest wait between retries"                                            # The doubling pause never grows beyond this value
 	"NETWORK_MAX_ATTEMPTS|0|int0|Give up after this many failures (0 = never)"                                         # How many failed attempts are allowed; 0 means keep trying forever
