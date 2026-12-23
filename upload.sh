@@ -875,10 +875,12 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 	if [[ $used_parallel -eq 0 ]]; then # Small PDF or failed parallel attempt: the original single-process workflow
 		run_logged_command "ghostscript ${pdf_path}" "$GHOSTSCRIPT_TIMEOUT_SECONDS" gs "${GHOSTSCRIPT_OPTIONS[@]}" -sOutputFile="$temporary_output" "$temporary_input" || gs_exit_code=$? # Run Ghostscript with a time limit
 		if ((gs_exit_code != 0)); then                                                                                                                                                    # Failure or timeout
-			fail_and_exit "Ghostscript failed or timed out for '${pdf_path}'." # Stop the script; the original is untouched
-		fi                                                                                                    # End of the failure check
-		[[ -s "$temporary_output" ]] || fail_and_exit "Ghostscript produced an empty file for '${pdf_path}'." # -s means the file exists and is not empty; otherwise stop
-		if ! validate_compressed_pdf "$temporary_output" "$page_count"; then                                  # Check the result like a merged one
+			log_message WARN "'${pdf_path}': Ghostscript failed or timed out (exit ${gs_exit_code}); keeping the original"
+			output_is_usable=0
+		elif [[ ! -s "$temporary_output" ]]; then # Missing or empty output
+			log_message WARN "'${pdf_path}': Ghostscript produced an empty file; keeping the original"
+			output_is_usable=0
+		elif ! validate_compressed_pdf "$temporary_output" "$page_count"; then # Check the result like a merged one
 			output_is_usable=0 # Do not use it; the original stays
 		fi # End of the validation
 	fi # End of the single-process workflow
@@ -889,8 +891,8 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 		return 0                                                                               # Leave the PDF for a later cycle
 	fi # End of the change check
 
-	compressed_size=$(stat -c %s -- "$temporary_output")       # Size of the compressed result
-	TOTAL_BYTES_BEFORE=$((TOTAL_BYTES_BEFORE + original_size)) # Add the original size to the running total
+	compressed_size=$(stat -c %s -- "$temporary_output" 2>/dev/null || echo 0) # Size of the compressed result
+	TOTAL_BYTES_BEFORE=$((TOTAL_BYTES_BEFORE + original_size))                 # Add the original size to the running total
 	# Final page check: the ORIGINAL file and the finished compressed file must have the same number of pages.
 	if [[ $output_is_usable -eq 1 ]]; then # Only needed while the output is still usable
 		local original_pages compressed_pages                                                        # Page counts read directly from the two files
