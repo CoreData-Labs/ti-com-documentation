@@ -1,0 +1,373 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+## These messages are used as headings in the recommendation doorhanger
+
+cfr-doorhanger-extension-heading = Recommended Extension
+cfr-doorhanger-feature-heading = Recommended Feature
+
+##
+
+cfr-doorhanger-extension-sumo-link =
+  .tooltiptext = Why am I seeing this
+
+cfr-doorhanger-extension-cancel-button = Not Now
+  .accesskey = N
+
+cfr-doorhanger-extension-ok-button = Add Now
+  .accesskey = A
+
+cfr-doorhanger-extension-manage-settings-button = Manage Recommendation Settings
+  .accesskey = M
+
+cfr-doorhanger-extension-never-show-recommendation = Don’t Show Me This Recommendation
+  .accesskey = S
+
+cfr-doorhanger-extension-learn-more-link = Learn more
+
+# This string is used on a new line below the add-on name
+# Variables:
+#   $name (String) - Add-on author name
+cfr-doorhanger-extension-author = by { $name }
+
+# This is a notification displayed in the address bar.
+# When clicked it opens a panel with a message for the user.
+cfr-doorhanger-extension-notification = Recommendation
+# .a11y-announcement is extracted in JS and announced via A11y.announce.
+cfr-doorhanger-extension-notification2 = Recommendation
+  .tooltiptext = Extension recommendation
+  .a11y-announcement = Extension recommendation available
+
+# This is a notification displayed in the address bar.
+# When clicked it opens a panel with a message for the user.
+# .a11y-announcement is extracted in JS and announced via A11y.announce.
+cfr-doorhanger-feature-notification = Recommendation
+  .tooltiptext = Feature recommendation
+  .a11y-announcement = Feature recommendation available
+
+## Add-on statistics
+## These strings are used to display the total number of
+## users and rating for an add-on. They are shown next to each other.
+
+# Variables:
+#   $total (Number) - The rating of the add-on from 1 to 5
+cfr-doorhanger-extension-rating =
+  .tooltiptext =
+    { $total ->
+        [one] { $total } star
+       *[other] { $total } stars
+    }
+# Variables:
+#   $total (Number) - The total number of users using the add-on
+cfr-doorhanger-extension-total-users =
+  { $total ->
+      [one] { $total } user
+     *[other] { $total } users
+  }
+
+## Firefox Accounts Message
+
+cfr-doorhanger-bookmark-fxa-header = Sync your bookmarks everywhere.
+cfr-doorhanger-bookmark-fxa-body-2 = Great find! Now don’t be left without this bookmark on your mobile devices. Get started with an account.
+cfr-doorhanger-bookmark-fxa-link-text = Sync bookmarks now…
+cfr-doorhanger-bookmark-fxa-close-btn-tooltip =
+  .aria-label = Close button
+  .title = Close
+
+## What's New toolbar button and panel
+
+# This string is used by screen readers to offer a text based alternative for
+# the notification icon
+cfr-badge-reader-label-newfeature = New feature:
+
+cfr-whatsnew-button =
+  .label = What’s New
+  .tooltiptext = What’s New
+
+cfr-whatsnew-release-notes-link-text = Read the release notes
+
+## Enhanced Tracking Protection Milestones
+
+# Variables:
+#   $blockedCount (Number) - The total count of blocked trackers. This number will always be greater than 1.
+#   $date (Datetime) - The date we began recording the count of blocked trackers
+cfr-doorhanger-milestone-heading2 =
+  { $blockedCount ->
+    *[other] { -brand-short-name } blocked over <b>{ $blockedCount }</b> trackers since { DATETIME($date, month: "long", year: "numeric") }!
+  }
+cfr-doorhanger-milestone-ok-button = See All
+  .accesskey = S
+cfr-doorhanger-milestone-close-button = Close
+  .accesskey = C
+
+## DOH Message
+
+cfr-doorhanger-doh-body = Your privacy matters. { -brand-short-name } now securely routes your DNS requests whenever possible to a partner service to protect you while you browse.
+cfr-doorhanger-doh-header = More secure, encrypted DNS lookups
+cfr-doorhanger-doh-primary-button-2 = Okay
+  .accesskey = O
+cfr-doorhanger-doh-secondary-button = Disable
+  .accesskey = D
+
+## Full Video Support CFR message
+
+cfr-doorhanger-video-support-body = Videos on this site may not play correctly on this version of { -brand-short-name }. For full video support, update { -brand-short-name } now.
+cfr-doorhanger-video-support-header = Update { -brand-short-name } to play video
+cfr-doorhanger-video-support-primary-button = Update Now
+  .accesskey = U
+
+## VPN promotion dialog for public Wi-Fi users
+##
+## If a user is detected to be on a public Wi-Fi network, they are given a
+## bit of info about how to improve their privacy and then offered a button
+## to the Mozilla VPN page and a link to dismiss the dialog.
+
+# This header text can be explicitly wrapped.
+spotlight-public-wifi-vpn-header = Looks like you’re using public Wi-Fi
+spotlight-public-wifi-vpn-body = To hide your location and browsing activity, consider a Virtual Private Network. It will help keep you protected when browsing in public places like airports and coffee shops.
+spotlight-public-wifi-vpn-primary-button = Stay private with { -mozilla-vpn-brand-name }
+  .accesskey = S
+spotlight-public-wifi-vpn-link = Not Now
+  .accesskey = N
+
+## Emotive Continuous Onboarding
+
+spotlight-better-internet-header = A better internet starts with you
+spotlight-better-internet-body = When you use { -brand-short-name}, you’re voting for an open and accessible internet that’s better for everyone.
+spotlight-peace-mind-header = We’ve got you covered
+spotlight-peace-mind-body = Every month, { -brand-short-name } blocks an average of over 3,000 trackers per user. Because nothing, especially privacy nuisances like trackers, should stand between you and the good internet.
+spotlight-pin-primary-button = { PLATFORM() ->
+    [macos] Keep in Dock
+   *[other] Pin to taskbar
+}
+spotlight-pin-secondary-button = Not now
+
+## MR2022 Background Update Windows native toast notification strings.
+##
+## These strings will be displayed by the Windows operating system in
+## a native toast, like:
+##
+## <b>multi-line title</b>
+## multi-line text
+## <img>
+## [ primary button ] [ secondary button ]
+##
+## The button labels are fitted into narrow fixed-width buttons by
+## Windows and therefore must be as narrow as possible.
+
+mr2022-background-update-toast-title = New { -brand-short-name }. More private. Fewer trackers. No compromises.
+mr2022-background-update-toast-text = Try the newest { -brand-short-name } now, upgraded with our strongest anti-tracking protection yet.
+
+# This button label will be fitted into a narrow fixed-width button by
+# Windows. Try to not exceed the width of the English text (compare it
+# using a variable font like Arial): the button can only fit 1-2
+# additional characters, exceeding characters will be truncated.
+mr2022-background-update-toast-primary-button-label = Open { -brand-shorter-name } Now
+
+# This button label will be fitted into a narrow fixed-width button by
+# Windows. Try to not exceed the width of the English text (compare it using a
+# variable font like Arial): the button can only fit 1-2 additional characters,
+# exceeding characters will be truncated.
+mr2022-background-update-toast-secondary-button-label = Remind Me Later
+
+## Cookie Banner Handling CFR
+
+cookie-banner-blocker-onboarding-header = { -brand-short-name } just refused a cookie banner for you
+cookie-banner-blocker-onboarding-body = Less distractions, less cookies tracking you on this site.
+cookie-banner-blocker-onboarding-learn-more = Learn more
+
+## These strings are used in the Fox doodle Pin/set default spotlights
+
+july-jam-headline = We’ve got you covered
+july-jam-body = Every month, { -brand-short-name } blocks an average of 3,000+ trackers per user, giving you safe, speedy access to the good internet.
+july-jam-set-default-primary = Open my links with { -brand-short-name }
+fox-doodle-pin-headline = Welcome back
+
+# “indie” is short for the term “independent”.
+# In this instance, free from outside influence or control.
+fox-doodle-pin-body = Here’s a quick reminder that you can keep your favorite indie browser just one click away.
+fox-doodle-pin-primary = Open my links with { -brand-short-name }
+fox-doodle-pin-secondary = Not now
+
+## These strings are used in the Set Firefox as Default PDF Handler for Existing Users experiment
+
+set-default-pdf-handler-headline = <strong>Your PDFs now open in { -brand-short-name }.</strong> Edit or sign forms directly in your browser. To change, search “PDF” in settings.
+set-default-pdf-handler-primary = Got it
+
+## FxA sync CFR
+
+fxa-sync-cfr-header = New device in your future?
+fxa-sync-cfr-body = Make sure your latest bookmarks, passwords, and tabs come with you any time you open a new { -brand-product-name } browser.
+fxa-sync-cfr-primary = Learn more
+  .accesskey = L
+fxa-sync-cfr-secondary = Remind me later
+  .accesskey = R
+
+## Device Migration FxA Spotlight
+
+device-migration-fxa-spotlight-heavy-user-header = Don’t forget to back up your data
+device-migration-fxa-spotlight-heavy-user-body = Make sure important info — like bookmarks and passwords — is updated and protected across all your devices.
+device-migration-fxa-spotlight-heavy-user-primary-button = Get started
+
+device-migration-fxa-spotlight-older-device-header = Peace of mind, from { -brand-product-name }
+device-migration-fxa-spotlight-older-device-body = An account keeps your important info updated and protected on any device you connect.
+device-migration-fxa-spotlight-older-device-primary-button = Create an account
+
+device-migration-fxa-spotlight-getting-new-device-header-2 = New device in your future?
+device-migration-fxa-spotlight-getting-new-device-body-2 = Follow a few simple steps to bring your bookmarks, history, and passwords with you when you get started on a new device.
+device-migration-fxa-spotlight-getting-new-device-primary-button = How to back up my data
+
+device-migration-fxa-spotlight-sync-header = Browse without missing a beat
+device-migration-fxa-spotlight-sync-body = Sync all your important info with encryption — like bookmarks and passwords. You can pull everything up anywhere you use { -brand-product-name }.
+device-migration-fxa-spotlight-sync-primary-button = Get started
+
+## Set as Default PDF Reader Infobar
+
+# The question portion of the following message should have the <strong> and </strong> tags surrounding it.
+pdf-default-notification-message = <strong>Make { -brand-short-name } your default PDF reader?</strong> Use { -brand-short-name } to read and edit PDFs saved to your computer.
+pdf-default-notification-set-default-button =
+    .label = Set as default
+pdf-default-notification-decline-button =
+    .label = Not now
+
+## Launch on login infobar notification
+
+launch-on-login-infobar-message = <strong>Open { -brand-short-name } every time you restart your computer?</strong> Now you can set { -brand-short-name } to open automatically when you restart your device.
+launch-on-login-learnmore = Learn more
+launch-on-login-infobar-confirm-button = Yes, open { -brand-short-name }
+  .accesskey = Y
+launch-on-login-infobar-reject-button = Not now
+  .accesskey = N
+
+## These string variants are used when the “launch on login” infobar
+## notification is displayed for a second time.
+
+launch-on-login-infobar-final-message = <strong>Open { -brand-short-name } every time you restart your computer?</strong> To manage your Startup preferences, search “startup” in settings.
+launch-on-login-infobar-final-reject-button = No thanks
+  .accesskey = N
+
+## Tail Fox Set Default Spotlight
+
+# This title is displayed together with the picture of a running fox with a long tail.
+# In English, this is a figure of speech meaning 'stop something from following you'.
+# If the localization of this message is challenging, consider using a simplified
+# alternative as a reference for translation: 'Keep unwanted trackers away'.
+tail-fox-spotlight-title = Keep pesky trackers off your tail
+tail-fox-spotlight-subtitle = Say goodbye to annoying ad trackers and settle into a safer, speedy internet experience.
+tail-fox-spotlight-primary-button = Open my links with { -brand-short-name }
+tail-fox-spotlight-secondary-button = Not now
+
+## Root Certificate Succession Infobar
+
+root-certificate-succession-infobar-january-message = <strong>Older versions of { -brand-short-name } may start to have problems on January 14, 2025.</strong>
+root-certificate-succession-infobar-march-message = <strong>Update to keep using { -brand-short-name } after March 14, 2025.</strong>
+root-certificate-succession-infobar-link = Why do I need to update?
+root-certificate-succession-infobar-primary-button =
+  .label = Update now
+  .accesskey = U
+root-certificate-succession-infobar-secondary-button =
+  .label = Later
+  .accesskey = L
+
+## Root Certificate Succession Windows Background Notification
+
+root-certificate-windows-background-notification-title = You missed an important { -brand-short-name } update
+root-certificate-windows-background-notification-subtitle = Parts of the browser will stop working soon if you don’t update. Now is a great time to get our latest protections and features.
+root-certificate-windows-background-notification-learn-more-button = Learn more
+root-certificate-windows-background-notification-update-button = Update { -brand-short-name }
+
+## FxA Menu Message variants
+
+fxa-menu-message-close-button =
+    .title = Close
+    .aria-label = Close
+
+fxa-menu-message-sign-up-button = Sign up
+
+fxa-menu-message-sync-devices-primary-text = Sync all your devices
+fxa-menu-message-sync-devices-secondary-text = Instantly get your info — like bookmarks and passwords — everywhere you use { -brand-short-name }.
+fxa-menu-message-sync-devices-collapsed-text = Sync all your devices
+
+fxa-menu-message-backup-data-primary-text = Back up your browser data
+fxa-menu-message-backup-data-secondary-text = Automatically protect bookmarks, passwords, and other info on all your devices.
+fxa-menu-message-backup-data-collapsed-text = Back up browser data
+
+fxa-menu-message-backup-sync-primary-text = Keep your data safe and synced
+fxa-menu-message-backup-sync-secondary-text = Sync backs up most of your data so you can access it everywhere you use { -brand-short-name }.
+fxa-menu-message-backup-sync-collapsed-text = Sync and back up data
+
+fxa-menu-message-mobile-primary-text = Send tabs to your phone
+fxa-menu-message-mobile-secondary-text = Pick up where you left off instantly when you sync your tabs with a mobile device.
+fxa-menu-message-mobile-collapsed-text = Sync with your phone
+
+## Multi-CTA Fox Doodle Spotlight
+
+multi-cta-fox-doodle-title = Welcome back
+
+multi-cta-fox-doodle-set-default-checkbox = Set { -brand-short-name } to default
+multi-cta-fox-doodle-pin-startmenu-checkbox = Pin { -brand-short-name } to Start menu
+multi-cta-fox-doodle-pin-checkbox  = { PLATFORM() ->
+    [macos] Keep { -brand-short-name } in Dock
+   *[other] Pin { -brand-short-name } to taskbar
+}
+multi-cta-fox-doodle-start-browsing-primary-button-label = Start browsing
+multi-cta-fox-doodle-main-browser-primary-button-label = Make { -brand-short-name } my main browser
+
+multi-cta-fox-doodle-quick-reminder-subtitle = Here’s a quick reminder that you can keep your favorite privacy-focused browser just one click away.
+multi-cta-fox-doodle-privacy-focused-subtitle  = { PLATFORM() ->
+    [macos] Keep your favorite privacy-focused browser just one click away. Set { -brand-short-name } as your default browser for opening links and keep it in your Dock.
+   *[other] Keep your favorite privacy-focused browser just one click away. Set { -brand-short-name } as your default browser for opening links and pin it to your taskbar.
+}
+multi-cta-fox-doodle-msix-privacy-focused-subtitle = Keep your favorite privacy-focused browser just one click away. Set { -brand-short-name } as your default browser for opening links and pin it to your taskbar and Start menu.
+���      k+Gk+GJH�rm�   �    a,:https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/ms-language-packs/b8aa99dd-b2b6-4312-8c40-d15867393b13.ftl strongly-framed 1 security-info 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 request-method GET response-head HTTP/2 200 
+content-type: application/octet-stream
+x-guploader-uploadid: AGQBYWyxIACouyInxuUFRJuMhngSI5T13ugh0MeEW7nxF0-3_1M1iQm2xq1HTOHH9yGbLXLr3MKTeCQ
+expires: Tue, 03 Mar 2026 13:21:05 GMT
+last-modified: Mon, 02 Dec 2024 20:56:25 GMT
+etag: "96c542dec016d9ec1ecc4dddfcbaac66"
+x-goog-generation: 1733172985945667
+x-goog-metageneration: 4
+x-goog-stored-content-encoding: identity
+x-goog-stored-content-length: 15829
+x-goog-hash: crc32c=Vecspg==, md5=lsVC3sAW2ewezE3d/LqsZg==
+x-goog-storage-class: STANDARD
+server: UploadServer
+via: 1.1 varnish, 1.1 varnish
+accept-ranges: bytes
+date: Wed, 23 Dec 2026 03:59:14 GMT
+age: 489655
+x-served-by: cache-bfi-krnt7300068-BFI, cache-lga-kjfk8660045-LGA
+x-cache: HIT, HIT
+x-cache-hits: 9819, 5460
+x-timer: S1797998355.685444,VS0,VE0
+access-control-allow-origin: *
+cache-control: public, max-age=31536000, immutable
+content-length: 15829
+X-Firefox-Spdy: h2
+ original-response-headers content-type: application/octet-stream
+x-guploader-uploadid: AGQBYWyxIACouyInxuUFRJuMhngSI5T13ugh0MeEW7nxF0-3_1M1iQm2xq1HTOHH9yGbLXLr3MKTeCQ
+expires: Tue, 03 Mar 2026 13:21:05 GMT
+last-modified: Mon, 02 Dec 2024 20:56:25 GMT
+etag: "96c542dec016d9ec1ecc4dddfcbaac66"
+x-goog-generation: 1733172985945667
+x-goog-metageneration: 4
+x-goog-stored-content-encoding: identity
+x-goog-stored-content-length: 15829
+x-goog-hash: crc32c=Vecspg==
+x-goog-hash: md5=lsVC3sAW2ewezE3d/LqsZg==
+x-goog-storage-class: STANDARD
+server: UploadServer
+via: 1.1 varnish, 1.1 varnish
+accept-ranges: bytes
+date: Wed, 23 Dec 2026 03:59:14 GMT
+age: 489655
+x-served-by: cache-bfi-krnt7300068-BFI, cache-lga-kjfk8660045-LGA
+x-cache: HIT, HIT
+x-cache-hits: 9819, 5460
+x-timer: S1797998355.685444,VS0,VE0
+access-control-allow-origin: *
+cache-control: public, max-age=31536000, immutable
+content-length: 15829
+X-Firefox-Spdy: h2
+ ctid 1 net-response-time-onstart 7 net-response-time-onstop 8      =�
