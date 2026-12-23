@@ -85,10 +85,13 @@ function apply_options() { # Turns the table into real, validated, read-only var
 			source="default" # Record that the default was used
 		fi                              # End of the source selection
 		if [[ $value == "auto" ]]; then # The word "auto" is a placeholder that must be replaced with a real value
-			case "$variable" in                                                    # Choose the replacement according to the setting's name
-			REPOSITORY_DIRECTORY) value="$PWD" ;;                                  # $PWD is the current working directory
-			LOCK_FILE) value="/tmp/auto-sync${REPOSITORY_DIRECTORY//\//_}.lock" ;; # Build a lock file name from the repository path, replacing every / with _
-			esac                                                                   # End of the name selection
+			case "$variable" in                   # Choose the replacement according to the setting's name
+			REPOSITORY_DIRECTORY) value="$PWD" ;; # $PWD is the current working directory
+			LOCK_FILE)                            # Name the lock after the repository's top folder, however the path was written
+				value=$(git -C "$REPOSITORY_DIRECTORY" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$REPOSITORY_DIRECTORY")
+				value="/tmp/auto-sync${value//\//_}.lock" # Replace every / with _
+				;;
+			esac # End of the name selection
 		fi                   # End of the auto handling
 		case "$kind" in      # Apply the validation rule that matches the setting's type
 		int1 | int0 | level) # These three types must all be whole numbers
@@ -139,7 +142,7 @@ FOLLOWER_PIDS=()            # List of process IDs of background log readers, so 
 PARALLEL_WORKER_PIDS=()     # Process IDs of the Ghostscript chunk workers that are running right now
 GHOSTSCRIPT_OPTIONS=()      # Ghostscript options shared by single-process and chunk compression
 CHUNK_WORKER_COUNT=1        # How many chunk workers may run at once for the PDF being processed
-declare -A INVALID_PDFS=()  # Path -> "mtime size" of PDFs that failed validation
+declare -A INVALID_PDFS=()  # Path -> "mtime size" of PDFs that are skipped until they change
 declare -A INVALID_DUE=()   # Path -> Unix time when it is deleted (0 = keep)
 STARTED_EPOCH=0             # Unix time (seconds since 1970) when the main loop began; 0 means not yet
 LAST_PUSH_EPOCH=0           # Unix time of the last push, used for the 12-hour rule
@@ -255,9 +258,9 @@ function start_following_extra_logs() { # Shows other programs' log files in thi
 	[[ -n "$EXTRA_LOG_FILES" ]] || return 0                                                           # Do nothing if no extra logs were configured
 	command -v tail >/dev/null || fail_and_exit "EXTRA_LOG_FILES is set but 'tail' is not installed." # The tail program is needed to follow a growing file
 	for followed_log_file in $EXTRA_LOG_FILES; do                                                     # Unquoted on purpose, so the space-separated list splits into file names
-		log_message INFO "Following other app's log: ${followed_log_file}"                                              # Announce which file is being followed
-		{ tail -n 0 -F --pid=$$ -- "$followed_log_file" 2>&1 | relay_output_to_log INFO "${followed_log_file##*/}"; } & # tail -F follows new lines, even after log rotation, and stops when this script ($$) exits
-		FOLLOWER_PIDS+=("$!")                                                                                           # Save the background process ID for cleanup
+		log_message INFO "Following other app's log: ${followed_log_file}"                                                   # Announce which file is being followed
+		{ tail -n 0 -F --pid=$$ -- "$followed_log_file" 2>&1 | relay_output_to_log INFO "${followed_log_file##*/}"; } 9>&- & # tail -F follows new lines and stops when this script ($$) exits; 9>&- keeps the lock out of it
+		FOLLOWER_PIDS+=("$!")                                                                                                # Save the background process ID for cleanup
 	done # End of the file loop
 } # End of start_following_extra_logs
 
@@ -331,8 +334,8 @@ trap cleanup_on_exit EXIT                                                    # E
 # ---------------- Startup Checks ----------------
 
 function verify_dependencies() { # Confirms every needed program is installed before any work starts
-	local command_name                                                                                                                                         # Holds one program name
-	for command_name in gs qpdf git stat sort head cut wc grep sed awk tr df id uname date sleep timeout mktemp mkdir cp mv rm chmod xargs flock cat nproc; do # The list of external programs the script relies on
+	local command_name                                                                                                                                              # Holds one program name
+	for command_name in gs qpdf git stat sort head cut wc grep sed awk tr df id uname date sleep timeout mktemp mkdir cp mv rm chmod xargs flock cat nproc tail; do # The list of external programs the script relies on
 		command -v "$command_name" >/dev/null || fail_and_exit "Dependency '${command_name}' is not installed or not in PATH." # command -v finds a program; if it cannot, stop with its name
 	done                                   # End of the program loop
 	if ! command -v fuser >/dev/null; then # fuser is optional and detects files that another process has open
@@ -351,6 +354,8 @@ function enter_repository_root() { # Moves to the top folder of the repository s
 	repository_root=$(git rev-parse --show-toplevel) || fail_and_exit "'${REPOSITORY_DIRECTORY}' is not inside a Git repository." # Ask Git for the top folder, and stop if this is not a repository
 	cd -- "${repository_root}"                                                                                                    # Change into it
 	log_message INFO "Watching repository: ${repository_root}"                                                                    # Record which repository is being watched
+	[[ -z "$(git ls-files --unmerged)" ]] || fail_and_exit "The repository has unresolved conflicts."                             # Never commit conflict markers
+	if rebase_is_in_progress; then fail_and_exit "A rebase is unfinished; finish or abort it first."; fi                          # A person must decide what to do
 } # End of enter_repository_root
 
 function prepare_atomic_staging_directory() { # Creates the folder where a compressed PDF waits just before it replaces the original
@@ -397,7 +402,7 @@ function count_staged_files() { # Counts the files waiting to be committed
 } # End of count_staged_files
 
 function count_staged_bytes() { # Adds up the sizes of the staged files
-	git diff --cached --name-only -z --no-renames --diff-filter=AM | { xargs -0 -r stat -c %s -- 2>/dev/null || true; } | awk '{ total += $1 } END { print total + 0 }' # -z and -0 handle any file name; stat gets each size and awk totals them; vanished files are ignored
+	git diff --cached --name-only -z --no-renames --diff-filter=AMT | { xargs -0 -r stat -c %s -- 2>/dev/null || true; } | awk '{ total += $1 } END { print total + 0 }' # -z and -0 handle any file name; stat gets each size and awk totals them; vanished files are ignored
 } # End of count_staged_bytes
 
 function add_local_ignore_rule() { # Ignores one path locally without changing .gitignore
@@ -406,9 +411,10 @@ function add_local_ignore_rule() { # Ignores one path locally without changing .
 	mkdir -p -- "${exclude_file%/*}"                                                     # ${exclude_file%/*} is its folder; mkdir -p creates it if needed
 	if [[ -f "$exclude_file" ]] && grep -q -x -F -- "$ignore_rule" "$exclude_file"; then # Check whether the exact rule is already present
 		return 0 # Leave without adding a duplicate
-	fi                                                          # End of the duplicate check
-	printf '%s\n' "$ignore_rule" >>"$exclude_file"              # >> appends the rule at the end of the file
-	log_message INFO "Added local ignore rule '${ignore_rule}'" # Record the new rule
+	fi                                                                                                      # End of the duplicate check
+	if [[ -s $exclude_file && -n $(tail -c 1 -- "$exclude_file") ]]; then printf '\n' >>"$exclude_file"; fi # End an unterminated last line first
+	printf '%s\n' "$ignore_rule" >>"$exclude_file"                                                          # >> appends the rule at the end of the file
+	log_message INFO "Added local ignore rule '${ignore_rule}'"                                             # Record the new rule
 } # End of add_local_ignore_rule
 
 function pdf_is_finished_downloading() { # Returns success only when a PDF looks complete and unused
@@ -432,14 +438,15 @@ function pdf_is_finished_downloading() { # Returns success only when a PDF looks
 	fi # End of the open-file check
 } # End of pdf_is_finished_downloading
 
-function filter_finished_pdfs() { # Passes on only the PDFs that pass all the readiness checks
-	local pdf_path modified_epoch now     # The path and the two times used to work out its age
-	while IFS= read -r -d '' pdf_path; do # Read NUL-separated names, so spaces and newlines are safe
-		if pdf_is_finished_downloading "$pdf_path"; then # Run the readiness checks
+function filter_finished_pdfs() { # Passes on up to $1 PDFs that pass all the readiness checks
+	local limit="$1" approved=0 pdf_path modified_epoch now # Limit, counter, the path and the two times
+	while IFS= read -r -d '' pdf_path; do                   # Read NUL-separated names, so spaces and newlines are safe
+		if ((approved < limit)) && pdf_is_finished_downloading "$pdf_path"; then # Run the readiness checks while there is room
 			modified_epoch=$(stat -c %Y -- "$pdf_path" 2>/dev/null) || continue                                        # Read the modification time
 			printf -v now '%(%s)T' -1                                                                                  # Current Unix time
 			log_message INFO "APPROVED '${pdf_path}' (modified $((now - modified_epoch))s ago): ready to compress" >&2 # Report the approval
 			printf '%s\0' "$pdf_path"                                                                                  # Output the path followed by a NUL byte
+			approved=$((approved + 1))                                                                                 # One less place in the batch
 		fi # End of the check
 	done # End of the reading loop
 } # End of filter_finished_pdfs
@@ -460,7 +467,7 @@ function filter_settled_pdfs() { # Quickly removes recently modified files using
 } # End of filter_settled_pdfs
 
 # Keeps broken files from filling the batch. A file comes back when it changes or its deletion is due.
-function skip_known_invalid_pdfs() { # Drops "size<TAB>path" records of PDFs that already failed validation
+function skip_known_invalid_pdfs() { # Drops "size<TAB>path" records of PDFs that are being skipped
 	local record path now due           # One record, its path, the time now and the deletion time
 	printf -v now '%(%s)T' -1           # Current Unix time
 	while IFS= read -r -d '' record; do # Read one NUL-separated record at a time
@@ -483,9 +490,8 @@ function list_pdfs_to_compress() { # Produces the list of PDFs to compress, smal
 		filter_settled_pdfs |                                                  # Remove files that changed too recently
 		skip_known_invalid_pdfs |                                              # Remove known damaged files
 		sort -z -n |                                                           # Sort by the leading number, which is now the size
-		sed -z -n "1,${1}p" |                                                  # Keep only as many as the batch has room for ($1)
 		cut -z -f2- |                                                          # Cut off the size column, leaving the path
-		filter_finished_pdfs                                                   # Finally run the slower checks on this short list
+		filter_finished_pdfs "$1"                                              # Run the slower checks, then limit to the room left ($1)
 } # End of list_pdfs_to_compress
 
 # Keeps settled files that fit GitHub and the batch. Logs go to stderr.
@@ -512,7 +518,7 @@ function filter_stageable_files() { # Decides which non-PDF files may be staged,
 		elif ((size > GITHUB_MAX_FILE_BYTES)); then # Over GitHub's per-file limit
 			if ! git --literal-pathspecs ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then exclude_oversized_file "$path" >&2; fi # Ignore it if untracked
 			log_message INFO "DENIED '${path}' (modified ${age}s ago): over the GitHub file limit" >&2                                    # Report the reason
-		elif ((room_files <= 0 || size > room_bytes)); then # No room by count or by size
+		elif ((room_files <= 0 || room_bytes <= 0)); then # "About" the byte limit: the last file may overshoot
 			log_message INFO "DENIED '${path}' (modified ${age}s ago): batch is full, waits for the next one" >&2 # Report the reason
 		else # Every check passed
 			log_message INFO "APPROVED '${path}' (modified ${age}s ago)" >&2 # Report the approval
@@ -570,6 +576,7 @@ function build_ghostscript_options() { # Builds the Ghostscript options once; si
 # QPDF exit code 0 = success, 2 = error, 3 = success with warnings; 0 and 3 are accepted below.
 function count_pdf_pages() { # Prints the page count of a PDF; fails unless QPDF reports a positive whole number
 	local pdf_file="$1" page_text exit_code=0                                                               # The file to inspect, the text QPDF printed and its exit code
+	if [[ $pdf_file == [-@]* ]]; then pdf_file="./$pdf_file"; fi                                            # QPDF would read such a name as an option or argument file
 	page_text=$(timeout "$QPDF_TIMEOUT_SECONDS" qpdf --show-npages "$pdf_file" 2>/dev/null) || exit_code=$? # --show-npages prints only the number of pages
 	if [[ $exit_code -ne 0 && $exit_code -ne 3 ]]; then                                                     # Exit code 3 only means "warnings"; anything else is a real failure
 		return 1 # Report failure to the caller
@@ -820,8 +827,8 @@ function replace_original_atomically() { # Replaces a PDF with its compressed ve
 	staging_file=$(mktemp "${ATOMIC_STAGING_DIRECTORY}/replace.XXXXXX") || return 1                   # A unique file next to the Git data, which is normally on the repository's filesystem
 	if [[ "$(stat -c %d -- "$ATOMIC_STAGING_DIRECTORY")" != "$(stat -c %d -- "$target_pdf")" ]]; then # Different device numbers mean different filesystems
 		log_message WARN "'${target_pdf}' is on another filesystem than the Git folder; the replacement will not be atomic." # A rename across filesystems is a copy
-	fi                                                                                    # End of the filesystem check
-	if ! cp -- "$compressed_file" "$staging_file" || ! chmod 644 -- "$staging_file"; then # Prepare the complete new file first; the original is still untouched here
+	fi                                                                                                          # End of the filesystem check
+	if ! cp -- "$compressed_file" "$staging_file" || ! chmod --reference="$target_pdf" -- "$staging_file"; then # Prepare the new file with the original's permissions
 		log_message WARN "REPLACE FAILED '${target_pdf}': could not prepare the new file; the original was not modified" # Explain what happened
 		rm -f -- "$staging_file"                                                                                         # Remove the half-written copy
 		return 1                                                                                                         # The caller keeps the original
@@ -930,9 +937,11 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 
 	final_size=$(stat -c %s -- "$pdf_path")               # Size of the file that would be committed
 	if [[ $final_size -gt $GITHUB_MAX_FILE_BYTES ]]; then # Check it against GitHub's limit
-		exclude_oversized_file "$pdf_path"                 # Exclude it from Git
-		TOTAL_PDFS_OVERSIZED=$((TOTAL_PDFS_OVERSIZED + 1)) # Count an oversized PDF
-		return 0                                           # Return without staging it
+		exclude_oversized_file "$pdf_path"                          # Exclude it from Git
+		TOTAL_PDFS_OVERSIZED=$((TOTAL_PDFS_OVERSIZED + 1))          # Count an oversized PDF
+		INVALID_PDFS["$pdf_path"]=$(stat -c '%Y %s' -- "$pdf_path") # Skip it until it changes (ignore rules do not cover tracked files)
+		INVALID_DUE["$pdf_path"]=0                                  # Never delete it
+		return 0                                                    # Return without staging it
 	fi # End of the limit check
 
 	run_logged_command "git-add" "$GIT_LOCAL_TIMEOUT_SECONDS" git --literal-pathspecs add --verbose -- "$pdf_path" || fail_and_exit "Failed to stage '${pdf_path}'." # git add marks the file as processed; --literal-pathspecs treats characters like * as ordinary text
@@ -1008,8 +1017,9 @@ function rebase_is_in_progress() { # Detects a rebase that stopped part-way, usu
 } # End of rebase_is_in_progress
 
 function pull_and_push_once() { # One attempt to synchronise with the remote
-	run_logged_command "git-pull" "$GIT_NETWORK_TIMEOUT_SECONDS" git pull --verbose --progress --rebase --autostash || return 1 # Fetch and replay local commits on top; --autostash temporarily sets aside uncommitted changes
-	run_logged_command "git-push" "$GIT_NETWORK_TIMEOUT_SECONDS" git push --verbose --progress                                  # Upload the commits; this result becomes the function's result
+	run_logged_command "git-pull" "$GIT_NETWORK_TIMEOUT_SECONDS" git pull --verbose --progress --rebase --autostash || return 1                           # Fetch and replay local commits on top; --autostash temporarily sets aside uncommitted changes
+	[[ -z "$(git ls-files --unmerged)" ]] || fail_and_exit "Unmerged files after pull (your changes are also in 'git stash list'); resolve them by hand." # git pull succeeds even when restoring the stash conflicts
+	run_logged_command "git-push" "$GIT_NETWORK_TIMEOUT_SECONDS" git push --verbose --progress                                                            # Upload the commits; this result becomes the function's result
 } # End of pull_and_push_once
 
 function sync_with_remote() { # Repeats pull and push until both succeed
@@ -1057,24 +1067,25 @@ function push_batch() { # Phase 2: commit the batch and upload it
 # ---------------- Main ----------------
 
 function main() { # The function that runs everything in order
-	reject_arguments "$@"                      # "$@" passes all script arguments to the check
-	apply_options                              # Load and validate the settings first
-	enable_shell_trace_if_requested            # Enable tracing early if asked
-	log_message INFO "Auto git sync starting." # First log message
-	verify_dependencies                        # Stop now if a program is missing
-	acquire_single_instance_lock               # Make sure no other copy is running
-	enter_repository_root                      # Move into the repository
-	prepare_atomic_staging_directory           # Create the folder used for atomic PDF replacement
-	verify_remote_access                       # Test the connection before doing any work
-	prepare_work_directory                     # Create the scratch folder
-	build_ghostscript_options                  # Prepare the Ghostscript options shared by all compression
-	start_following_extra_logs                 # Start showing other logs, if any
-	log_all_options                            # Print the settings
-	log_environment_report                     # Print system and repository details
-	verify_free_disk_space                     # Check disk space once before starting
-	STARTED_EPOCH=$(date +%s)                  # Mark the start of monitoring
-	LAST_PUSH_EPOCH=$STARTED_EPOCH             # Start the 12-hour push timer
-	LAST_HEARTBEAT_EPOCH=$STARTED_EPOCH        # Start the status-line timer
+	reject_arguments "$@"                                                          # "$@" passes all script arguments to the check
+	apply_options                                                                  # Load and validate the settings first
+	enable_shell_trace_if_requested                                                # Enable tracing early if asked
+	log_message INFO "Auto git sync starting."                                     # First log message
+	verify_dependencies                                                            # Stop now if a program is missing
+	acquire_single_instance_lock                                                   # Make sure no other copy is running
+	enter_repository_root                                                          # Move into the repository
+	prepare_atomic_staging_directory                                               # Create the folder used for atomic PDF replacement
+	verify_remote_access                                                           # Test the connection before doing any work
+	prepare_work_directory                                                         # Create the scratch folder
+	build_ghostscript_options                                                      # Prepare the Ghostscript options shared by all compression
+	start_following_extra_logs                                                     # Start showing other logs, if any
+	log_all_options                                                                # Print the settings
+	log_environment_report                                                         # Print system and repository details
+	verify_free_disk_space                                                         # Check disk space once before starting
+	if [[ $(git rev-list --count '@{u}..HEAD') -gt 0 ]]; then sync_with_remote; fi # Push commits left over from an earlier run
+	STARTED_EPOCH=$(date +%s)                                                      # Mark the start of monitoring
+	LAST_PUSH_EPOCH=$STARTED_EPOCH                                                 # Start the 12-hour push timer
+	LAST_HEARTBEAT_EPOCH=$STARTED_EPOCH                                            # Start the status-line timer
 
 	while true; do # The main loop runs until the script is stopped or fails
 		CYCLE_NUMBER=$((CYCLE_NUMBER + 1)) # Count this pass
