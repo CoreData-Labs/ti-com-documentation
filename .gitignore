@@ -259,5 +259,6 @@ $RECYCLE.BIN/
 *.egg-link
 *.whl
 chromium_profile/
+firefox_profile/
 *.part
 
