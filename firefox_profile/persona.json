@@ -1,0 +1,28 @@
+{
+  "format": 1,
+  "seed": 864786059,
+  "pin": {},
+  "timezone": "America/New_York",
+  "languages": [
+    "en-US",
+    "en"
+  ],
+  "firefox_language": "en-US",
+  "keyboard": "0409:00000409",
+  "location": {
+    "latitude": 39.039367,
+    "longitude": -77.466443,
+    "accuracy": 5798.0
+  },
+  "processors": 12,
+  "canvas_noise_seed": 28,
+  "media_devices_delay_ms": 560,
+  "storage_quota_mb": 10240,
+  "reduced_motion": false,
+  "reduced_transparency": false,
+  "gpu": {
+    "renderer": "ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    "vendor": "Google Inc. (NVIDIA)",
+    "int_params": "3379|16384,3408|4,32883|2048,33000|2147483647,33001|2147483647,34024|16384,34045|2,34076|16384,34852|8,34921|16,34930|16,35071|2048,35076|-8,35077|7,35371|12,35373|12,35374|24,35375|24,35376|65536,35377|212988,35379|200704,35380|256,35657|4096,35658|16380,35659|120,35660|16,35661|32,35968|4,35978|120,35979|4,36063|8,36183|8,36203|4294967294,36347|4095,36348|30,36349|1024,37137|0,37154|120,37157|120,37447|1000000000,38449|4"
+  }
+}
