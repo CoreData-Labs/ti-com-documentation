@@ -9,6 +9,8 @@
 # 6. Compresses a PDF only when it is completely downloaded.
 # 7. PDFs with more than 25 pages are split into blocks of 25 pages, the blocks are
 #    compressed by several Ghostscript processes at once, merged with QPDF and validated.
+# 8. Every new or modified PDF is validated before it is split or compressed. A damaged
+#    PDF is deleted (a tracked one is restored from Git instead).
 # Run: bash upload.sh   (no arguments; change settings with environment variables)
 # Every setting and its value is printed at startup.
 # -----------------------------------------------------------------------------
@@ -47,6 +49,8 @@ declare -ra OPTION_DEFINITIONS=( # Read-only array with one setting per entry, w
 	"MIN_FREE_DISK_MB|1024|int0|Exit when free disk space drops below this"                                            # The script stops if free disk space falls below this many megabytes
 	"HEARTBEAT_SECONDS|60|int1|How often to log a status line"                                                         # How often a status line shows that the script is still running
 	"PDF_SETTLE_SECONDS|30|int0|A file must be unchanged this long before it is used"                                  # A file must be unchanged this long, so half-written files are left alone
+	"DELETE_INVALID_PDFS|1|bool|1 = delete damaged PDFs"                                                               # When 0, damaged PDFs are only skipped
+	"INVALID_PDF_DELETE_AFTER_SECONDS|3600|int0|A damaged PDF must be unchanged this long before it is deleted"        # Protects a download that has only paused
 	"LOG_EVERY_SKIPPED_PDF|1|bool|1 = log every skipped PDF"                                                           # Turns the per-file "skipping" messages for recent PDFs on or off
 	"LOG_LEVEL_NUMBER|0|level|0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=FATAL"                                               # Only messages at this level or higher are printed
 	"SHELL_TRACE|0|bool|1 = print every shell command"                                                                 # When 1, Bash prints each command before running it, for debugging
@@ -135,6 +139,8 @@ FOLLOWER_PIDS=()            # List of process IDs of background log readers, so 
 PARALLEL_WORKER_PIDS=()     # Process IDs of the Ghostscript chunk workers that are running right now
 GHOSTSCRIPT_OPTIONS=()      # Ghostscript options shared by single-process and chunk compression
 CHUNK_WORKER_COUNT=1        # How many chunk workers may run at once for the PDF being processed
+declare -A INVALID_PDFS=()  # Path -> "mtime size" of PDFs that failed validation
+declare -A INVALID_DUE=()   # Path -> Unix time when it is deleted (0 = keep)
 STARTED_EPOCH=0             # Unix time (seconds since 1970) when the main loop began; 0 means not yet
 LAST_PUSH_EPOCH=0           # Unix time of the last push, used for the 12-hour rule
 LAST_HEARTBEAT_EPOCH=0      # Unix time of the last status line
@@ -146,6 +152,7 @@ TOTAL_PDFS_COMPRESSED=0     # Count of PDFs that compression made smaller
 TOTAL_PDFS_PARALLEL=0       # Count of PDFs that were compressed by the parallel (chunked) workflow
 TOTAL_PDFS_KEPT_ORIGINAL=0  # Count of PDFs kept as they were because compression did not help
 TOTAL_PDFS_OVERSIZED=0      # Count of PDFs still too large for GitHub after compression
+TOTAL_PDFS_DELETED=0        # Count of damaged PDFs deleted or restored
 TOTAL_BYTES_BEFORE=0        # Combined size of processed PDFs before compression
 TOTAL_BYTES_AFTER=0         # Combined size of the same PDFs afterwards
 TOTAL_PUSHES=0              # Number of successful pushes
@@ -265,6 +272,7 @@ function log_statistics() { # Prints totals for compression and pushing
 		uptime_seconds=$(($(date +%s) - STARTED_EPOCH)) # Current time minus start time
 	fi                                                                                                                                                                                                                                                  # End of the uptime calculation
 	log_message INFO "STATS: uptime=$(format_duration "$uptime_seconds") cycles=${CYCLE_NUMBER} compressed=${TOTAL_PDFS_COMPRESSED} (parallel=${TOTAL_PDFS_PARALLEL}) kept-original=${TOTAL_PDFS_KEPT_ORIGINAL} oversized-pdfs=${TOTAL_PDFS_OVERSIZED}" # Show running time, loop count and PDF counts
+	log_message INFO "STATS: damaged PDFs removed=${TOTAL_PDFS_DELETED}"                                                                                                                                                                                # Show how many damaged PDFs were removed
 	log_message INFO "STATS: PDF size before=$(format_bytes "$TOTAL_BYTES_BEFORE") after=$(format_bytes "$TOTAL_BYTES_AFTER") saved=$(format_bytes "$saved_bytes") (${saved_percent}%)"                                                                 # Show PDF sizes before and after, and the saving
 	log_message INFO "STATS: pushes=${TOTAL_PUSHES} files-pushed=${TOTAL_FILES_PUSHED} data-pushed=$(format_bytes "$TOTAL_BYTES_PUSHED")"                                                                                                               # Show how many pushes, files and bytes were uploaded
 } # End of log_statistics
@@ -421,11 +429,7 @@ function pdf_is_finished_downloading() { # Returns success only when a PDF looks
 	if command -v fuser >/dev/null && fuser -s -- "$pdf_path" 2>/dev/null; then # Does any process have the file open?
 		log_message INFO "DENIED '${pdf_path}' (modified ${age}s ago): another process has it open" >&2 # Report the reason
 		return 1                                                                                        # Not ready
-	fi                                                                          # End of the open-file check
-	if [[ "$(head -c 5 -- "$pdf_path" 2>/dev/null || true)" != "%PDF-" ]]; then # A real PDF begins with %PDF-
-		log_message INFO "DENIED '${pdf_path}' (modified ${age}s ago): not a valid PDF" >&2 # Report the reason
-		return 1                                                                            # Not ready
-	fi # End of the signature check
+	fi # End of the open-file check
 } # End of pdf_is_finished_downloading
 
 function filter_finished_pdfs() { # Passes on only the PDFs that pass all the readiness checks
@@ -455,6 +459,20 @@ function filter_settled_pdfs() { # Quickly removes recently modified files using
 	done # End of the record loop
 } # End of filter_settled_pdfs
 
+# Keeps broken files from filling the batch. A file comes back when it changes or its deletion is due.
+function skip_known_invalid_pdfs() { # Drops "size<TAB>path" records of PDFs that already failed validation
+	local record path now due           # One record, its path, the time now and the deletion time
+	printf -v now '%(%s)T' -1           # Current Unix time
+	while IFS= read -r -d '' record; do # Read one NUL-separated record at a time
+		path="${record#*$'\t'}"                                                                                                             # The path follows the first tab
+		if [[ -n "${INVALID_PDFS["$path"]:-}" && "${INVALID_PDFS["$path"]}" == "$(stat -c '%Y %s' -- "$path" 2>/dev/null || true)" ]]; then # Known and unchanged
+			due=${INVALID_DUE["$path"]:-0}        # 0 means it is never deleted
+			((due > 0 && now >= due)) || continue # Skip it until deletion is due
+		fi                      # End of the known-file check
+		printf '%s\0' "$record" # Pass the record on
+	done # End of the record loop
+} # End of skip_known_invalid_pdfs
+
 function list_pdfs_to_compress() { # Produces the list of PDFs to compress, smallest first
 	{ # Braces combine the output of two commands into one stream
 		git ls-files -z --others --exclude-standard # List files Git does not track yet, respecting .gitignore
@@ -463,6 +481,7 @@ function list_pdfs_to_compress() { # Produces the list of PDFs to compress, smal
 		{ grep -z -i '\.pdf$' || true; } |                                     # Keep names ending in .pdf, ignoring case; || true allows no matches
 		{ xargs -0 -r stat --printf='%Y\t%s\t%n\0' -- 2>/dev/null || true; } | # Print time, size and name for each file, separated by tabs
 		filter_settled_pdfs |                                                  # Remove files that changed too recently
+		skip_known_invalid_pdfs |                                              # Remove known damaged files
 		sort -z -n |                                                           # Sort by the leading number, which is now the size
 		sed -z -n "1,${1}p" |                                                  # Keep only as many as the batch has room for ($1)
 		cut -z -f2- |                                                          # Cut off the size column, leaving the path
@@ -579,6 +598,53 @@ function validate_compressed_pdf() { # Checks a compressed PDF: integrity first,
 	fi                                                                           # End of the page count comparison
 	log_message DEBUG "VALIDATED '${pdf_file}': readable, ${actual_pages} pages" # Record the success
 } # End of validate_compressed_pdf
+
+# Returns 0 = valid, 1 = damaged (may be deleted), 2 = could not be checked (always kept).
+function validate_source_pdf() { # Checks a PDF before it is split or compressed
+	local pdf_file="$1" label_path="$2" report exit_code=0 pages                                     # File to check, name for the log and results
+	report=$(timeout "$QPDF_TIMEOUT_SECONDS" qpdf --check "$pdf_file" 2>&1) || exit_code=$?          # Parse the whole file
+	if grep -q -i -E ': invalid password|encryption filter|unsupported .*encrypt' <<<"$report"; then # Protected, not damaged
+		log_message WARN "UNCHECKED '${label_path}': password or unsupported encryption; file kept" # Explain
+		return 2                                                                                    # Keep it
+	fi                                                                                                                                                                                                                                                                    # End of the encryption check
+	if [[ $exit_code -eq 0 || $exit_code -eq 2 || $exit_code -eq 3 ]] && grep -q -i -E "file is damaged|reconstruct cross-reference|error decoding stream|unexpected EOF|recovered stream length|can't find PDF header|unable to find (trailer|/Root)" <<<"$report"; then # Real damage
+		log_message WARN "INVALID PDF '${label_path}': ${report}" # Show what QPDF found
+		return 1                                                  # Damaged
+	fi                                                  # End of the damage check
+	if [[ $exit_code -ne 0 && $exit_code -ne 3 ]]; then # Timeout, crash or another failure that proves nothing
+		log_message WARN "UNCHECKED '${label_path}': qpdf --check exit ${exit_code}; file kept: ${report}" # Explain
+		return 2                                                                                           # Keep it
+	fi                                              # End of the exit code check
+	if ! pages=$(count_pdf_pages "$pdf_file"); then # Must have a positive page count
+		log_message WARN "INVALID PDF '${label_path}': no readable pages" # Explain
+		return 1                                                          # Damaged
+	fi                                                             # End of the page check
+	log_message INFO "VALID PDF '${label_path}': ${pages} page(s)" # Record the success
+} # End of validate_source_pdf
+
+# An untracked file is removed. A tracked file is restored from Git, so that a bad
+# overwrite never deletes the good copy on GitHub.
+function handle_invalid_pdf() { # Deletes a damaged PDF, or remembers it for later
+	local pdf_path="$1" signature="$2" verdict="$3" now due=0                      # Path, "mtime size", validation result and timing
+	printf -v now '%(%s)T' -1                                                      # Current Unix time
+	if [[ $verdict -eq 1 && $DELETE_INVALID_PDFS == "1" && ! -L $pdf_path ]]; then # Only proven damage, never a link
+		due=$((${signature%% *} + INVALID_PDF_DELETE_AFTER_SECONDS)) # Modification time plus the waiting period
+	fi                                                                                        # End of the eligibility check
+	INVALID_PDFS["$pdf_path"]="$signature"                                                    # Do not retry until it changes
+	INVALID_DUE["$pdf_path"]=$due                                                             # When to delete it
+	((due > 0 && now >= due)) || return 0                                                     # Not due yet, or never
+	[[ "$(stat -c '%Y %s' -- "$pdf_path" 2>/dev/null || true)" == "$signature" ]] || return 0 # It changed, so check again later
+	pdf_is_finished_downloading "$pdf_path" || return 0                                       # Never delete a file in use
+	if git --literal-pathspecs ls-files --error-unmatch -- "$pdf_path" >/dev/null 2>&1; then  # Tracked by Git
+		run_logged_command "git-restore" "$GIT_LOCAL_TIMEOUT_SECONDS" git --literal-pathspecs checkout -- "$pdf_path" || fail_and_exit "Failed to restore '${pdf_path}'." # Put the good copy back
+		log_message WARN "RESTORED '${pdf_path}': the damaged version was discarded"                                                                                      # Report it
+	else # A new file
+		rm -f -- "$pdf_path"                                 # Delete it permanently
+		log_message WARN "DELETED damaged PDF '${pdf_path}'" # Report it
+	fi                                                       # End of the tracked check
+	unset 'INVALID_PDFS[$pdf_path]' 'INVALID_DUE[$pdf_path]' # Forget it
+	TOTAL_PDFS_DELETED=$((TOTAL_PDFS_DELETED + 1))           # Count it
+} # End of handle_invalid_pdf
 
 # The pool size is the smallest of: CPU cores, MAX_PARALLEL_GS_PROCESSES,
 # free memory / 1024 MB, and the number of chunks. It is at least 1.
@@ -773,7 +839,7 @@ function replace_original_atomically() { # Replaces a PDF with its compressed ve
 } # End of replace_original_atomically
 
 # Flow for one PDF:
-#   copy -> count pages -> (parallel workflow if large, else single Ghostscript run)
+#   copy -> validate -> (parallel workflow if large, else single Ghostscript run)
 #   -> check the original did not change meanwhile -> replace it if the result is
 #   valid and smaller -> enforce the GitHub size limit -> git add.
 # If the parallel workflow fails, the single-process workflow is used as a fallback.
@@ -781,7 +847,7 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 	local pdf_path="$1" position_text="$2"                                                              # The PDF path and a progress label such as [3/57]
 	local temporary_input="${WORK_DIRECTORY}/input.pdf" temporary_output="${WORK_DIRECTORY}/output.pdf" # Work on copies inside the private temporary folder
 	local original_size original_signature compressed_size final_size                                   # Variables for sizes and the change-detection value
-	local page_count="" used_parallel=0 output_is_usable=1 gs_exit_code=0                               # Page count (empty = unknown), strategy flag, validation result and Ghostscript status
+	local page_count="" used_parallel=0 output_is_usable=1 gs_exit_code=0 verdict=0                     # Page count, strategy flag, validation results and Ghostscript status
 
 	original_size=$(stat -c %s -- "$pdf_path")                                                       # %s is the size in bytes before compression
 	original_signature=$(stat -c '%Y %s' -- "$pdf_path")                                             # Time and size together reveal later whether the file was replaced
@@ -789,14 +855,15 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 	cp -- "$pdf_path" "$temporary_input"                                                             # Copy the PDF so Ghostscript never reads the live file
 	rm -f -- "$temporary_output"                                                                     # Delete any output left from an earlier run
 
-	if page_count=$(count_pdf_pages "$temporary_input"); then # Ask QPDF for the number of pages
-		log_message INFO "PAGES '${pdf_path}': ${page_count}" # Report it
-	else # QPDF could not read the file (damaged, encrypted, ...)
-		page_count=""                                                                                                                       # Unknown
-		log_message WARN "PAGES '${pdf_path}': page count unavailable; using single-process compression and skipping page-count validation" # Explain the consequence
-	fi # End of the page count
+	validate_source_pdf "$temporary_input" "$pdf_path" || verdict=$? # Check the copy before any split or compression
+	if ((verdict != 0)); then                                        # Damaged or unreadable
+		rm -f -- "$temporary_input"                                     # Remove the copy
+		handle_invalid_pdf "$pdf_path" "$original_signature" "$verdict" # Delete, restore or remember it
+		return 0                                                        # Not compressed or staged
+	fi                                               # End of the validity check
+	page_count=$(count_pdf_pages "$temporary_input") # Page count of the valid PDF
 
-	if [[ -n "$page_count" && $page_count -gt $PARALLEL_COMPRESSION_CHUNK_PAGES ]]; then # More pages than one block: split it and compress the blocks in parallel
+	if [[ $page_count -gt $PARALLEL_COMPRESSION_CHUNK_PAGES ]]; then # More pages than one block: split it and compress the blocks in parallel
 		if compress_pdf_in_parallel "$pdf_path" "$temporary_input" "$temporary_output" "$page_count"; then # Split, compress, merge, validate
 			used_parallel=1 # The output is already validated
 		else # Any problem in the parallel workflow
@@ -805,13 +872,13 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 		fi # End of the parallel attempt
 	fi # End of the strategy choice
 
-	if [[ $used_parallel -eq 0 ]]; then # Small PDF, unknown page count or failed parallel attempt: the original single-process workflow
+	if [[ $used_parallel -eq 0 ]]; then # Small PDF or failed parallel attempt: the original single-process workflow
 		run_logged_command "ghostscript ${pdf_path}" "$GHOSTSCRIPT_TIMEOUT_SECONDS" gs "${GHOSTSCRIPT_OPTIONS[@]}" -sOutputFile="$temporary_output" "$temporary_input" || gs_exit_code=$? # Run Ghostscript with a time limit
 		if ((gs_exit_code != 0)); then                                                                                                                                                    # Failure or timeout
 			fail_and_exit "Ghostscript failed or timed out for '${pdf_path}'." # Stop the script; the original is untouched
 		fi                                                                                                    # End of the failure check
 		[[ -s "$temporary_output" ]] || fail_and_exit "Ghostscript produced an empty file for '${pdf_path}'." # -s means the file exists and is not empty; otherwise stop
-		if [[ -n "$page_count" ]] && ! validate_compressed_pdf "$temporary_output" "$page_count"; then        # Check the result like a merged one
+		if ! validate_compressed_pdf "$temporary_output" "$page_count"; then                                  # Check the result like a merged one
 			output_is_usable=0 # Do not use it; the original stays
 		fi # End of the validation
 	fi # End of the single-process workflow
@@ -825,7 +892,7 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 	compressed_size=$(stat -c %s -- "$temporary_output")       # Size of the compressed result
 	TOTAL_BYTES_BEFORE=$((TOTAL_BYTES_BEFORE + original_size)) # Add the original size to the running total
 	# Final page check: the ORIGINAL file and the finished compressed file must have the same number of pages.
-	if [[ $output_is_usable -eq 1 && -n "$page_count" ]]; then # Only possible when QPDF could read the original
+	if [[ $output_is_usable -eq 1 ]]; then # Only needed while the output is still usable
 		local original_pages compressed_pages                                                        # Page counts read directly from the two files
 		original_pages=$(count_pdf_pages "$pdf_path") || original_pages="unreadable"                 # Count the pages of the original file on disk
 		compressed_pages=$(count_pdf_pages "$temporary_output") || compressed_pages="unreadable"     # Count the pages of the final compressed (merged) file
