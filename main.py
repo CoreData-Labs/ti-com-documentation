@@ -58,13 +58,14 @@ from urllib.parse import (
     urlunsplit,
 )  # Web address handling.
 
-from playwright.sync_api import (
+import base64  # Decodes PDFs fetched inside the page.
+from invisible_playwright.sync_api import (
     Error as PlaywrightError,
 )  # General browser automation error.
-from playwright.sync_api import (
+from invisible_playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError,
 )  # Browser automation timeout error.
-from playwright.sync_api import sync_playwright  # Starts Playwright.
+from invisible_playwright.sync_api import InvisiblePlaywright  # Starts Firefox.
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent  # Folder containing this script.
 DATABASE_PATH = (
@@ -72,8 +73,8 @@ DATABASE_PATH = (
 )  # The single database file.
 LOCAL_PDF_DIRECTORY = SCRIPT_DIRECTORY / "PDFs"  # Folder of PDF files on disk.
 PROFILE_DIRECTORY = (
-    SCRIPT_DIRECTORY / "chromium_profile"
-)  # Saved browser cookies and login session.
+    SCRIPT_DIRECTORY / "firefox_profile"
+)  # Saved cookies and login session (a Chromium profile cannot be reused).
 
 TI_HOME_URL = "https://www.ti.com/"  # TI home page.
 START_PAGE_URL = (
@@ -337,41 +338,25 @@ class BrowserSession:  # Owns the browser and its single tab.
     """One Chromium, one tab, started and logged in only when first needed."""  # Describes the class.
 
     def __init__(self):  # Nothing is started yet.
-        self.playwright = self.context = self.page = None  # No driver, browser or tab.
+        self.launcher = self.context = self.page = None  # No launcher, browser or tab.
         self.is_alive = False  # The browser is not running.
         self.logged_in = False  # Login has not happened.
 
-    def launch(self):  # Starts Chromium.
-        preferences = (
-            PROFILE_DIRECTORY / "Default" / "Preferences"
-        )  # Location of the preferences file.
-        preferences.parent.mkdir(
-            parents=True, exist_ok=True
-        )  # Create its folder if needed.
-        preferences.write_text(  # Write the preferences.
-            json.dumps(
-                {"plugins": {"always_open_pdf_externally": True}}
-            ),  # Download PDFs instead of displaying them.
-            encoding="utf-8",  # Text encoding.
-        )  # End of the write.
+    def launch(self):  # Starts invisible Firefox.
         logger.info(
-            "Launching Chromium (headless=%s, profile=%s, timeout=%d s)",
+            "Launching invisible Firefox (headless=%s, profile=%s)",
             RUN_HEADLESS,
             PROFILE_DIRECTORY,
-            MAXIMUM_TIMEOUT_SECONDS,
         )  # Report the launch.
-        self.playwright = sync_playwright().start()  # Start the automation driver.
-        self.context = self.playwright.chromium.launch_persistent_context(  # Open a browser that keeps its profile.
-            str(PROFILE_DIRECTORY),  # Profile folder.
+        self.launcher = InvisiblePlaywright(
+            profile_dir=PROFILE_DIRECTORY,  # Persistent login; also keeps one fingerprint.
             headless=RUN_HEADLESS,  # Show or hide the window.
-            accept_downloads=True,  # Allow file downloads.
-            timeout=PAGE_TIMEOUT_MILLISECONDS,  # Launch time limit.
-            args=[
-                "--blink-settings=imagesEnabled=false",
-                "--disable-remote-fonts",
-                "--log-level=3",
-            ],  # Skip images and fonts, and reduce browser logging.
-        )  # End of the launch.
+            locale="en-US",  # The scraper reads English page text.
+            extra_prefs={
+                "pdfjs.disabled": True
+            },  # Download PDFs instead of displaying them.
+        )  # End of the settings.
+        self.context = self.launcher.__enter__()  # A persistent browser context.
         self.context.set_default_timeout(
             PAGE_TIMEOUT_MILLISECONDS
         )  # Time limit for element operations.
@@ -383,9 +368,7 @@ class BrowserSession:  # Owns the browser and its single tab.
         )  # Note when the browser closes.
         self.context.on("page", self._close_popup)  # Handle newly opened tabs.
         self.is_alive = True  # The browser is ready.
-        logger.info(
-            "Chromium started successfully with profile %s", PROFILE_DIRECTORY
-        )  # Report success.
+        logger.info("Firefox started successfully")  # Report success.
 
     def _close_popup(self, opened):  # Closes unwanted popup tabs.
         if (
@@ -443,27 +426,19 @@ class BrowserSession:  # Owns the browser and its single tab.
                 bad_page.close()  # Close it.
         except PlaywrightError:  # The browser is not usable.
             logger.warning(
-                "Could not replace the tab after %s; closing Chromium so it can restart",
+                "Could not replace the tab after %s; closing Firefox so it can restart",
                 reason,
                 exc_info=True,
             )  # Report it.
             self.close()  # Shut down so it can restart later.
 
-    def close(self):  # Releases the browser and driver.
-        for item, method in (
-            (self.context, "close"),
-            (self.playwright, "stop"),
-        ):  # Handle the browser, then the driver.
-            if item is not None:  # Skip anything never started.
-                try:  # It may already be dead.
-                    getattr(item, method)()  # Call its shutdown method.
-                except Exception:  # Shutdown failed.
-                    logger.warning(
-                        "Browser shutdown step %r failed; continuing",
-                        method,
-                        exc_info=True,
-                    )  # Report it.
-        self.playwright = self.context = self.page = None  # Forget all objects.
+    def close(self):  # Releases the browser.
+        if self.launcher is not None:  # Was it started?
+            try:  # It may already be dead.
+                self.launcher.__exit__(None, None, None)  # Close browser and driver.
+            except Exception:  # Shutdown failed.
+                logger.warning("Browser shutdown failed; continuing", exc_info=True)
+        self.launcher = self.context = self.page = None  # Forget all objects.
         self.is_alive = False  # The browser is not running.
 
 
@@ -505,7 +480,8 @@ def recover(
     if "HTTP 429" in message:  # Is the site limiting requests?
         time.sleep(MAXIMUM_TIMEOUT_SECONDS)  # Wait before continuing.
     if re.search(
-        r"ERR_(INTERNET|NAME_NOT|NETWORK|CONNECTION|TIMED_OUT|ADDRESS)", message
+        r"NS_ERROR_(UNKNOWN|NET|OFFLINE|CONNECTION|PROXY)|ERR_(INTERNET|NAME_NOT|NETWORK|CONNECTION|TIMED_OUT|ADDRESS)",
+        message,
     ):  # Is it a network error?
         wait_for_network()  # Wait for the network.
     if attempt_number >= MAXIMUM_ATTEMPTS:  # Was this the last attempt?
@@ -1777,38 +1753,53 @@ def strip_query(url):  # Removes query and fragment from an address.
     )  # Rebuild it without them.
 
 
+# invisible_playwright has no context.request, so requests are made inside the page.
+PAGE_FETCH_SCRIPT = """async ([url, method, timeout]) => {
+    const response = await fetch(url, {method, credentials: 'include', signal: AbortSignal.timeout(timeout)});
+    let body = '';
+    if (method === 'GET' && response.ok) {
+        const blob = await response.blob();
+        body = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result.split(',')[1] || '');
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(blob);
+        });
+    }
+    return {status: response.status, url: response.url, body};
+}"""
+
+
+def page_fetch(
+    page, url, method, timeout
+):  # Same-origin request with the page's cookies.
+    if (
+        urlsplit(page.url).hostname != urlsplit(url).hostname
+    ):  # Browsers block other origins.
+        page.goto(
+            urljoin(url, "/technical-documents/techdoc"), wait_until="domcontentloaded"
+        )
+    return page.evaluate(PAGE_FETCH_SCRIPT, [url, method, timeout])
+
+
 def check_redirect_target(
     page, document_url
-):  # Follows redirects without fetching the file, so a known target is never downloaded.
-    current = document_url  # Address being examined.
-    for _ in range(5):  # A short redirect chain at most.
-        try:  # This is only a saving, so failures are not fatal.
-            response = page.context.request.head(
-                current, max_redirects=0, timeout=OPTIONAL_DROPDOWN_TIMEOUT_MILLISECONDS
-            )  # Headers only.
-            location = (
-                response.headers.get("location")
-                if 300 <= response.status < 400
-                else None
-            )  # Next address.
-            response.dispose()  # Free the response.
-        except PlaywrightError as error:  # The check is not supported or failed.
-            logger.debug(
-                "Redirect check failed for %s: %s", current, error
-            )  # Record it.
-            return  # Download normally.
-        if not location:  # End of the chain.
-            return  # Nothing matched.
-        current = urljoin(current, location)  # Follow it.
-        path = urlsplit(current).path.lower()  # Where it points.
-        if path.endswith(".pdf") or path.startswith(
-            PDF_URL_PATH_PREFIXES
-        ):  # A document address?
-            existing = local_file_for([current])  # Is it already here?
-            if existing is not None:  # Yes.
-                raise LocalFileExists(
-                    strip_query(current), existing
-                )  # Skip the download.
+):  # Follows redirects with HEAD, so a file already here is never downloaded.
+    try:  # This is only a saving, so failures are not fatal.
+        response = page_fetch(
+            page, document_url, "HEAD", OPTIONAL_DROPDOWN_TIMEOUT_MILLISECONDS
+        )  # Headers only.
+    except PlaywrightError as error:  # For example, a redirect to another host.
+        logger.debug("Redirect check failed for %s: %s", document_url, error)
+        return  # Download normally.
+    final = response["url"]  # Where the redirects ended.
+    path = urlsplit(final).path.lower()  # Where it points.
+    if final != document_url and (
+        path.endswith(".pdf") or path.startswith(PDF_URL_PATH_PREFIXES)
+    ):  # A different document address?
+        existing = local_file_for([final])  # Is it already here?
+        if existing is not None:  # Yes.
+            raise LocalFileExists(strip_query(final), existing)  # Skip the download.
 
 
 def download_pdf(
@@ -1829,24 +1820,17 @@ def download_pdf(
             document_url,
             error,
         )  # Report the fallback.
-        response = page.context.request.get(
-            document_url, timeout=PAGE_TIMEOUT_MILLISECONDS, max_redirects=20
-        )  # Direct request.
-        try:  # Always free the response.
-            check_status(response.status, document_url)  # Check the status.
-            if (
-                urlsplit(response.url).hostname == LOGIN_HOST
-            ):  # Did it reach the login portal?
-                raise SkipDocument(
-                    "authentication required (redirected to login.ti.com)"
-                )  # Skip it.
-            final_url = strip_query(response.url)  # Final address.
-            existing = local_file_for([final_url])  # Is the target already on disk?
-            if existing is not None:  # Do not read the body.
-                raise LocalFileExists(final_url, existing)  # Skip the download.
-            data = response.body()  # Read the bytes.
-        finally:  # Always clean up.
-            response.dispose()  # Free the memory.
+        response = page_fetch(page, document_url, "GET", PAGE_TIMEOUT_MILLISECONDS)
+        check_status(response["status"], document_url)  # Check the status.
+        if urlsplit(response["url"]).hostname == LOGIN_HOST:  # Login portal?
+            raise SkipDocument(
+                "authentication required (redirected to login.ti.com)"
+            )  # Skip it.
+        final_url = strip_query(response["url"])  # Final address.
+        existing = local_file_for([final_url])  # Is the target already on disk?
+        if existing is not None:  # Keep the existing file.
+            raise LocalFileExists(final_url, existing)  # Skip saving.
+        data = base64.b64decode(response["body"])  # The PDF bytes.
     else:  # A download started.
         try:  # The temporary copy is always removed.
             suggested = (
