@@ -3,14 +3,16 @@
 # Auto Git Sync Script (exits on any error; network errors are retried)
 # 1. Compresses each new or modified PDF (smallest first), then stages it.
 # 2. Uses the Git index as the "already compressed" marker.
-# 3. Stages all other files as they are. Only .gitignore decides what is excluded.
+# 3. Stages all other files as they are. Ignore patterns belong in .gitignore.
 # 4. Pushes at 100 files, about 1 GB, or 12 hours, whichever comes first.
 # 5. Commits before pulling. Retries failed pulls and pushes with a growing wait.
 # 6. Compresses a PDF only when it is completely downloaded.
 # 7. PDFs with more than 25 pages are split into blocks of 25 pages, the blocks are
 #    compressed one after another, merged with QPDF and validated.
-# 8. Every new or modified PDF is validated before it is split or compressed. A damaged
-#    PDF is deleted (a tracked one is restored from Git instead).
+# 8. Every new or modified PDF is validated before it is split or compressed, and again
+#    afterwards. A damaged PDF is deleted (also when Git tracks it).
+#    A bad compressed copy is deleted and made again; after 3 bad copies the PDF is deleted.
+#    Nothing is restored from Git.
 # 9. One copy of this script runs per repository, and each copy runs one Ghostscript process at a time.
 # Run: bash upload.sh   (no arguments; change settings with environment variables)
 # Every setting and its value is printed at startup.
@@ -31,31 +33,32 @@ fi # End of the Bash version check
 
 # ENVIRONMENT_VARIABLE|default|kind|meaning
 declare -ra OPTION_DEFINITIONS=( # Read-only array with one setting per entry, written as name|default|type|description
-	"REPOSITORY_DIRECTORY|auto|text|Repository to watch (auto = the current directory)"                         # Folder of the Git repository to watch; "auto" means the folder you start the script from
-	"CHECK_INTERVAL_SECONDS|5|int1|Seconds to sleep between repository checks"                                  # How long the main loop pauses between two checks of the repository
-	"MAX_BATCH_SIZE|100|int1|Maximum number of files in one commit/push"                                        # A push is triggered once this many files are staged
-	"MAX_BATCH_BYTES|1000000000|int1|Stop adding files to a batch at about this many bytes"                     # A push is triggered once staged files reach this many bytes (about 1 GB)
-	"MAX_SECONDS_BETWEEN_PUSHES|43200|int1|Force a push after this many seconds"                                # Push anyway after this long (43200 seconds is 12 hours)
-	"GITHUB_MAX_FILE_BYTES|104857600|int1|Files larger than this are not uploaded"                              # GitHub rejects files over 100 MiB, so larger files are never staged
-	"GHOSTSCRIPT_QUALITY|/ebook|quality|/screen, /ebook, /printer, /prepress or /default"                       # Ghostscript preset; /ebook balances smaller size against readable quality
-	"GHOSTSCRIPT_TIMEOUT_SECONDS|21600|int1|Time limit for one PDF (or one chunk of a PDF)"                     # Maximum time Ghostscript may spend on one PDF, or on one chunk of a split PDF, before it is stopped
-	"PDF_CHUNK_PAGES|25|int1|PDFs with more pages than this are split into blocks of this many pages"           # Smaller (or equal) PDFs are compressed in one piece; the last block of a split PDF may be shorter
-	"QPDF_TIMEOUT_SECONDS|21600|int1|Time limit for one QPDF call (page count, split, merge, check)"            # Maximum time for one QPDF command
-	"GIT_LOCAL_TIMEOUT_SECONDS|21600|int1|Time limit for local git commands"                                    # Maximum time for local Git commands such as add and commit
-	"GIT_NETWORK_TIMEOUT_SECONDS|21600|int1|Time limit for git pull and push"                                   # Maximum time for one Git pull or push over the network
-	"NETWORK_RETRY_DELAY_SECONDS|30|int1|Wait before the first network retry"                                   # Pause before the first retry after a network failure; later pauses double
-	"NETWORK_RETRY_MAX_DELAY_SECONDS|600|int1|Longest wait between retries"                                     # The doubling pause never grows beyond this value
-	"NETWORK_MAX_ATTEMPTS|0|int0|Give up after this many failures (0 = never)"                                  # How many failed attempts are allowed; 0 means keep trying forever
-	"MIN_FREE_DISK_MB|1024|int0|Exit when free disk space drops below this"                                     # The script stops if free disk space falls below this many megabytes
-	"HEARTBEAT_SECONDS|60|int1|How often to log a status line"                                                  # How often a status line shows that the script is still running
-	"PDF_SETTLE_SECONDS|30|int0|A file must be unchanged this long before it is used"                           # A file must be unchanged this long, so half-written files are left alone
-	"DELETE_INVALID_PDFS|1|bool|1 = delete damaged PDFs"                                                        # When 0, damaged PDFs are only skipped
-	"INVALID_PDF_DELETE_AFTER_SECONDS|3600|int0|A damaged PDF must be unchanged this long before it is deleted" # Protects a download that has only paused
-	"LOG_EVERY_SKIPPED_PDF|1|bool|1 = log every skipped PDF"                                                    # Turns the per-file "skipping" messages for recent PDFs on or off
-	"LOG_LEVEL_NUMBER|0|level|0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=FATAL"                                        # Only messages at this level or higher are printed
-	"SHELL_TRACE|0|bool|1 = print every shell command"                                                          # When 1, Bash prints each command before running it, for debugging
-	"EXTRA_LOG_FILES||text|Other apps' log files to merge into this output"                                     # Space-separated log files from other programs to show in this console
-	"LOCK_FILE|auto|text|Lock file that prevents two copies running"                                            # A lock on this file stops two copies working on the same repository
+	"REPOSITORY_DIRECTORY|auto|text|Repository to watch (auto = the current directory)"                      # Folder of the Git repository to watch; "auto" means the folder you start the script from
+	"CHECK_INTERVAL_SECONDS|5|int1|Seconds to sleep between repository checks"                               # How long the main loop pauses between two checks of the repository
+	"MAX_BATCH_SIZE|100|int1|Maximum number of files in one commit/push"                                     # A push is triggered once this many files are staged
+	"MAX_BATCH_BYTES|1000000000|int1|Stop adding files to a batch at about this many bytes"                  # A push is triggered once staged files reach this many bytes (about 1 GB)
+	"MAX_SECONDS_BETWEEN_PUSHES|43200|int1|Force a push after this many seconds"                             # Push anyway after this long (43200 seconds is 12 hours)
+	"GITHUB_MAX_FILE_BYTES|104857600|int1|Files larger than this are not uploaded"                           # GitHub rejects files over 100 MiB, so larger files are never staged
+	"GHOSTSCRIPT_QUALITY|/ebook|quality|/screen, /ebook, /printer, /prepress or /default"                    # Ghostscript preset; /ebook balances smaller size against readable quality
+	"GHOSTSCRIPT_TIMEOUT_SECONDS|21600|int1|Time limit for one Ghostscript run (a whole PDF or one chunk)"   # Maximum time Ghostscript may spend on one PDF, or on one chunk of a split PDF, before it is stopped
+	"PDF_CHUNK_PAGES|25|int1|PDFs with more pages than this are split into blocks of this many pages"        # Smaller (or equal) PDFs are compressed in one piece; the last block of a split PDF may be shorter
+	"MAX_COMPRESSION_ATTEMPTS|3|int1|Attempts to get a good copy before a PDF is given up"                   # Stops an endless split-and-delete loop
+	"QPDF_TIMEOUT_SECONDS|21600|int1|Time limit for one QPDF call (page count, split, merge, check)"         # Maximum time for one QPDF command
+	"GIT_LOCAL_TIMEOUT_SECONDS|21600|int1|Time limit for local git commands"                                 # Maximum time for local Git commands such as add and commit
+	"GIT_NETWORK_TIMEOUT_SECONDS|21600|int1|Time limit for git pull and push"                                # Maximum time for one Git pull or push over the network
+	"NETWORK_RETRY_DELAY_SECONDS|30|int1|Wait before the first network retry"                                # Pause before the first retry after a network failure; later pauses double
+	"NETWORK_RETRY_MAX_DELAY_SECONDS|600|int1|Longest wait between retries"                                  # The doubling pause never grows beyond this value
+	"NETWORK_MAX_ATTEMPTS|0|int0|Give up after this many failures (0 = never)"                               # How many failed attempts are allowed; 0 means keep trying forever
+	"MIN_FREE_DISK_MB|1024|int0|Exit when free disk space drops below this"                                  # The script stops if free disk space falls below this many megabytes
+	"HEARTBEAT_SECONDS|60|int1|How often to log a status line"                                               # How often a status line shows that the script is still running
+	"PDF_SETTLE_SECONDS|30|int0|A file must be unchanged this long before it is used"                        # A file must be unchanged this long, so half-written files are left alone
+	"DELETE_INVALID_PDFS|1|bool|1 = delete damaged PDFs"                                                     # When 0, damaged PDFs are only skipped
+	"INVALID_PDF_DELETE_AFTER_SECONDS|0|int0|A damaged PDF must be unchanged this long before it is deleted" # Protects a download that has only paused
+	"LOG_EVERY_SKIPPED_PDF|1|bool|1 = log every skipped PDF"                                                 # Turns the per-file "skipping" messages for recent PDFs on or off
+	"LOG_LEVEL_NUMBER|0|level|0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=FATAL"                                     # Only messages at this level or higher are printed
+	"SHELL_TRACE|0|bool|1 = print every shell command"                                                       # When 1, Bash prints each command before running it, for debugging
+	"EXTRA_LOG_FILES||text|Other apps' log files to merge into this output"                                  # Space-separated log files from other programs to show in this console
+	"LOCK_FILE|auto|text|Lock file that prevents two copies running"                                         # A lock on this file stops two copies working on the same repository
 ) # End of the settings table
 
 declare -A OPTION_SOURCES=() # Associative array remembering whether each value came from the environment or the default
@@ -153,7 +156,7 @@ TOTAL_PDFS_COMPRESSED=0     # Count of PDFs that compression made smaller
 TOTAL_PDFS_SPLIT=0          # Count of PDFs that were compressed by the split (chunked) workflow
 TOTAL_PDFS_KEPT_ORIGINAL=0  # Count of PDFs kept as they were because compression did not help
 TOTAL_PDFS_OVERSIZED=0      # Count of PDFs still too large for GitHub after compression
-TOTAL_PDFS_DELETED=0        # Count of damaged PDFs deleted or restored
+TOTAL_PDFS_DELETED=0        # Count of bad PDFs deleted
 TOTAL_BYTES_BEFORE=0        # Combined size of processed PDFs before compression
 TOTAL_BYTES_AFTER=0         # Combined size of the same PDFs afterwards
 TOTAL_PUSHES=0              # Number of successful pushes
@@ -206,12 +209,12 @@ function relay_output_to_log() { # Reads text from a pipe and logs each line wit
 } # End of relay_output_to_log
 
 function run_logged_command() { # Runs any command with a time limit and records everything it prints
-	local source_label="$1" timeout_seconds="$2" exit_code=0 started_epoch                                                                                     # The first argument is a label and the second the time limit in seconds
-	shift 2                                                                                                                                                    # Drop those two arguments, so "$@" is now just the command
-	started_epoch=$(date +%s)                                                                                                                                  # Remember the start time to measure the duration
-	log_message DEBUG "[${source_label}] running (limit ${timeout_seconds}s): $*"                                                                              # Record the exact command before running it
-	timeout --foreground --kill-after=30 "$timeout_seconds" "$@" 2>&1 | tr '\r' '\n' | relay_output_to_log DEBUG "$source_label" || exit_code=${PIPESTATUS[0]} # timeout limits run time (--foreground lets Ctrl+C reach the command), 2>&1 merges errors, tr splits progress lines, PIPESTATUS keeps the command's own exit code
-	if [[ $exit_code -eq 124 || $exit_code -eq 137 ]]; then                                                                                                    # timeout returns 124, or 137 after a forced kill, when time runs out
+	local source_label="$1" timeout_seconds="$2" exit_code=0 started_epoch                                                                                          # The first argument is a label and the second the time limit in seconds
+	shift 2                                                                                                                                                         # Drop those two arguments, so "$@" is now just the command
+	started_epoch=$(date +%s)                                                                                                                                       # Remember the start time to measure the duration
+	log_message DEBUG "[${source_label}] running (limit ${timeout_seconds}s): $*"                                                                                   # Record the exact command before running it
+	timeout --foreground --kill-after=30 "$timeout_seconds" "$@" 2>&1 9>&- | tr '\r' '\n' | relay_output_to_log DEBUG "$source_label" || exit_code=${PIPESTATUS[0]} # timeout limits run time (--foreground lets Ctrl+C reach the command), 2>&1 merges errors, 9>&- keeps the lock out of the command and its helpers, tr splits progress lines, PIPESTATUS keeps the command's own exit code
+	if [[ $exit_code -eq 124 || $exit_code -eq 137 ]]; then                                                                                                         # timeout returns 124, or 137 after a forced kill, when time runs out
 		log_message WARN "[${source_label}] TIMED OUT or was killed (limit ${timeout_seconds}s)" # Warn that the command was stopped
 	fi                                                                                                              # End of the timeout check
 	log_message DEBUG "[${source_label}] finished with exit code ${exit_code} in $(($(date +%s) - started_epoch))s" # Log the exit code and how many seconds the command took
@@ -235,9 +238,9 @@ function next_retry_delay() { # Calculates a longer pause for the next retry
 } # End of next_retry_delay
 
 function retry_network_command() { # Repeats one network command until it works or the attempt limit is reached
-	local source_label="$1" timeout_seconds="$2" attempt=0 delay=$NETWORK_RETRY_DELAY_SECONDS # Set up the label, time limit, attempt counter and first pause
-	shift 2                                                                                   # Remove the first two arguments, leaving the command
-	while true; do                                                                            # Loop until a return statement leaves the function
+	local source_label="$1" timeout_seconds="$2" attempt=0 delay=$((NETWORK_RETRY_DELAY_SECONDS < NETWORK_RETRY_MAX_DELAY_SECONDS ? NETWORK_RETRY_DELAY_SECONDS : NETWORK_RETRY_MAX_DELAY_SECONDS)) # Set up the label, time limit, attempt counter and first pause
+	shift 2                                                                                                                                                                                         # Remove the first two arguments, leaving the command
+	while true; do                                                                                                                                                                                  # Loop until a return statement leaves the function
 		attempt=$((attempt + 1))                                            # Count this attempt
 		if run_logged_command "$source_label" "$timeout_seconds" "$@"; then # Run the command; the if is true when it succeeds
 			return 0 # Return 0, meaning success
@@ -309,9 +312,9 @@ function cleanup_on_exit() { # Runs automatically however the script ends
 	fi # End of the folder check
 } # End of cleanup_on_exit
 
-trap 'log_message FATAL "Command failed at line $LINENO: $BASH_COMMAND"' ERR # ERR trap: when a command fails unexpectedly, log its line number and text
-trap 'log_message WARN "Stop signal received."; exit 130' INT TERM           # Ctrl-C (INT) or systemctl stop (TERM) exits with status 130, which then runs cleanup
-trap cleanup_on_exit EXIT                                                    # EXIT trap: call cleanup_on_exit on every exit
+trap 'log_message FATAL "Command failed at line $LINENO: $BASH_COMMAND" >&2' ERR # ERR trap: log to stderr, so the message never ends up in captured output
+trap 'log_message WARN "Stop signal received."; exit 130' INT TERM               # Ctrl-C (INT) or systemctl stop (TERM) exits with status 130, which then runs cleanup
+trap cleanup_on_exit EXIT                                                        # EXIT trap: call cleanup_on_exit on every exit
 
 # ---------------- Startup Checks ----------------
 
@@ -350,7 +353,7 @@ function prepare_atomic_staging_directory() { # Creates the folder where a compr
 function verify_remote_access() { # Proves that pushing can work before spending time on compression
 	local upstream_name remote_name remote_url                                                                                                                                  # Variables for the branch, remote and address
 	upstream_name=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || fail_and_exit "The current branch has no upstream. Run: git push -u origin <branch>" # @{u} means the upstream branch that the current branch tracks
-	remote_name="${upstream_name%%/*}"                                                                                                                                          # %%/* removes everything from the first slash, leaving the remote name
+	remote_name=$(git config --get "branch.$(git symbolic-ref --short HEAD).remote")                                                                                            # Ask Git, because a remote name may itself contain a slash
 	remote_url=$(git remote get-url "$remote_name" | sed -e 's#//[^/@]*@#//***@#')                                                                                              # Get the remote's address and use sed to hide any password or token in it
 	log_message INFO "Upstream branch: ${upstream_name}; remote URL: ${remote_url}"                                                                                             # Show where changes will be pushed
 	retry_network_command "git-ls-remote" 120 git ls-remote --heads "$remote_name" || fail_and_exit "Cannot reach remote '${remote_name}'."                                     # ls-remote contacts the server without changing anything; failures are retried
@@ -464,8 +467,8 @@ function skip_known_invalid_pdfs() { # Drops "size<TAB>path" records of PDFs tha
 
 function list_pdfs_to_compress() { # Produces the list of PDFs to compress, smallest first
 	{ # Braces combine the output of two commands into one stream
-		git ls-files -z --others --exclude-standard # List files Git does not track yet, respecting .gitignore
-		git diff --name-only -z --diff-filter=MT    # List tracked files that were modified (M) or changed type (T)
+		git ls-files -z --others --exclude-standard                        # List files Git does not track yet, respecting .gitignore
+		git diff --name-only -z --diff-filter=MT --ignore-submodules=dirty # List tracked files that were modified (M) or changed type (T)
 	} | # Send the combined list into the pipeline
 		{ grep -z -i '\.pdf$' || true; } |                                     # Keep names ending in .pdf, ignoring case; || true allows no matches
 		{ xargs -0 -r stat --printf='%Y\t%s\t%n\0' -- 2>/dev/null || true; } | # Print time, size and name for each file, separated by tabs
@@ -514,19 +517,19 @@ function filter_stageable_files() { # Decides which non-PDF files may be staged,
 function list_other_changed_files() { # Lists non-PDF changes and deletions that can be staged
 	local maximum_files="$1" room_bytes="$2" # The limits are a file count and a byte count
 	{                                        # Braces combine three Git listings
-		git ls-files -z --others --exclude-standard | grep -z -v -i '\.pdf$' || true # New non-PDF files; grep -v excludes the PDFs
-		git diff --name-only -z --diff-filter=MT | grep -z -v -i '\.pdf$' || true    # Modified non-PDF files
-		git diff --name-only -z --diff-filter=D                                      # Deleted files of any type, including PDFs
+		git ls-files -z --others --exclude-standard | grep -z -v -i '\.pdf$' || true                        # New non-PDF files; grep -v excludes the PDFs
+		git diff --name-only -z --diff-filter=MT --ignore-submodules=dirty | grep -z -v -i '\.pdf$' || true # Modified non-PDF files
+		git diff --name-only -z --diff-filter=D                                                             # Deleted files of any type, including PDFs
 	} | sort -z -u | filter_stageable_files "$room_bytes" "$maximum_files" # Remove duplicates, apply the file checks, then limit the count
 } # End of list_other_changed_files
 
 # ---------------- Phase 1: PDF Compression ----------------
 
-function exclude_oversized_file() { # Excludes a file that GitHub would refuse, so it cannot block every push
-	local escaped_path                                                               # Holds the path with special characters escaped
-	escaped_path=$(printf '%s' "$1" | sed -e 's/[][\\*?]/\\&/g')                     # sed puts a backslash before [ ] \ * ? so the path is matched literally
-	add_local_ignore_rule "/${escaped_path}"                                         # The leading / anchors the rule to the repository root
-	log_message WARN "'$1' exceeds the GitHub size limit and is now ignored by Git." # Tell the operator the file will not be uploaded
+function exclude_oversized_file() { # Adds a local ignore rule for a file that GitHub would refuse
+	local escaped_path                                                              # Holds the path with special characters escaped
+	escaped_path=$(printf '%s' "$1" | sed -e 's/[][\\*?]/\\&/g' -e 's/ $/\\ /')     # Escape [ ] \ * ? and a trailing space, so the path is matched literally
+	add_local_ignore_rule "/${escaped_path}"                                        # The leading / anchors the rule to the repository root
+	log_message WARN "'$1' exceeds the GitHub size limit and will not be uploaded." # An ignore rule has no effect on a file Git already tracks
 } # End of exclude_oversized_file
 
 # -----------------------------------------------------------------------------
@@ -564,24 +567,19 @@ function count_pdf_pages() { # Prints the page count of a PDF; fails unless QPDF
 	printf '%s' "$page_text"                 # Print the number so the caller can capture it
 } # End of count_pdf_pages
 
-# Used for every chunk, for the merged file and for whole-file output.
-# A file is accepted only if QPDF can read it (warnings allowed) AND it has exactly the expected pages.
-function validate_compressed_pdf() { # Checks a compressed PDF: integrity first, then the page count
-	local pdf_file="$1" expected_pages="$2" check_label="${3:-qpdf-check}" actual_pages check_exit_code=0    # The file, the page count it must have, the log label and the check result
-	run_logged_command "$check_label" "$QPDF_TIMEOUT_SECONDS" qpdf --check "$pdf_file" || check_exit_code=$? # qpdf --check parses the whole file
-	if [[ $check_exit_code -ne 0 && $check_exit_code -ne 3 ]]; then                                          # 3 means warnings only
-		log_message WARN "VALIDATION FAILED '${pdf_file}': qpdf --check exit ${check_exit_code}" # Explain which check failed
-		return 1                                                                                 # Not valid
-	fi                                                     # End of the integrity check
-	if ! actual_pages=$(count_pdf_pages "$pdf_file"); then # Read the page count of the result
-		log_message WARN "VALIDATION FAILED '${pdf_file}': page count could not be read" # Explain which check failed
-		return 1                                                                         # Not valid
+# Used on every file the script writes: blocks, compressed copies, the merged file and the replacement.
+# A file is accepted only if it passes the damage check AND has exactly the expected pages.
+function validate_compressed_pdf() { # Checks a PDF the script has just written
+	local pdf_file="$1" expected_pages="$2" check_label="${3:-output}" actual_pages # The file, the page count it must have and a name for the log
+	validate_source_pdf "$pdf_file" "$check_label" || return 1                      # Same damage check as for a new PDF
+	if ! actual_pages=$(count_pdf_pages "$pdf_file"); then                          # Read the page count
+		log_message WARN "VALIDATION FAILED '${check_label}': page count could not be read" # Explain which check failed
+		return 1                                                                            # Not valid
 	fi                                          # End of the page count read
 	if ((actual_pages != expected_pages)); then # Every page must still be there
-		log_message WARN "VALIDATION FAILED '${pdf_file}': ${actual_pages} pages, expected ${expected_pages}" # Show both numbers
-		return 1                                                                                              # Not valid
-	fi                                                                           # End of the page count comparison
-	log_message DEBUG "VALIDATED '${pdf_file}': readable, ${actual_pages} pages" # Record the success
+		log_message WARN "VALIDATION FAILED '${check_label}': ${actual_pages} pages, expected ${expected_pages}" # Show both numbers
+		return 1                                                                                                 # Not valid
+	fi # End of the page count comparison
 } # End of validate_compressed_pdf
 
 # Returns 0 = valid, 1 = damaged (may be deleted), 2 = could not be checked (always kept).
@@ -607,10 +605,24 @@ function validate_source_pdf() { # Checks a PDF before it is split or compressed
 	log_message INFO "VALID PDF '${label_path}': ${pages} page(s)" # Record the success
 } # End of validate_source_pdf
 
-# An untracked file is removed. A tracked file is restored from Git, so that a bad
-# overwrite never deletes the good copy on GitHub.
-function handle_invalid_pdf() { # Deletes a damaged PDF, or remembers it for later
-	local pdf_path="$1" signature="$2" verdict="$3" now due=0                      # Path, "mtime size", validation result and timing
+# Deletes a bad PDF. Nothing is restored from Git: for a tracked file the deletion
+# is staged and pushed like any other deletion.
+function delete_bad_pdf() { # Removes a PDF that cannot be used, or only skips it if deleting is off
+	local pdf_path="$1"                                        # The file in the repository
+	if [[ $DELETE_INVALID_PDFS != "1" || -L $pdf_path ]]; then # Deleting is off, or it is a link
+		INVALID_PDFS["$pdf_path"]=$(stat -c '%Y %s' -- "$pdf_path")   # Skip it until it changes
+		INVALID_DUE["$pdf_path"]=0                                    # Never delete it
+		log_message WARN "SKIPPED bad PDF '${pdf_path}': not deleted" # Report it
+		return 0                                                      # Keep the file
+	fi                                                                      # End of the keep case
+	rm -f -- "$pdf_path" || fail_and_exit "Failed to delete '${pdf_path}'." # Delete it
+	unset 'INVALID_PDFS[$pdf_path]' 'INVALID_DUE[$pdf_path]'                # Forget it
+	TOTAL_PDFS_DELETED=$((TOTAL_PDFS_DELETED + 1))                          # Count it
+	log_message WARN "DELETED bad PDF '${pdf_path}'"                        # Report it
+} # End of delete_bad_pdf
+
+function handle_invalid_pdf() { # Handles a PDF that failed the damage check
+	local pdf_path="$1" signature="$2" verdict="$3" now due=0                      # Path, "mtime size", check result and timing
 	printf -v now '%(%s)T' -1                                                      # Current Unix time
 	if [[ $verdict -eq 1 && $DELETE_INVALID_PDFS == "1" && ! -L $pdf_path ]]; then # Only proven damage, never a link
 		due=$((${signature%% *} + INVALID_PDF_DELETE_AFTER_SECONDS)) # Modification time plus the waiting period
@@ -620,93 +632,73 @@ function handle_invalid_pdf() { # Deletes a damaged PDF, or remembers it for lat
 	((due > 0 && now >= due)) || return 0                                                     # Not due yet, or never
 	[[ "$(stat -c '%Y %s' -- "$pdf_path" 2>/dev/null || true)" == "$signature" ]] || return 0 # It changed, so check again later
 	pdf_is_finished_downloading "$pdf_path" || return 0                                       # Never delete a file in use
-	if git --literal-pathspecs ls-files --error-unmatch -- "$pdf_path" >/dev/null 2>&1; then  # Tracked by Git
-		run_logged_command "git-restore" "$GIT_LOCAL_TIMEOUT_SECONDS" git --literal-pathspecs checkout -- "$pdf_path" || fail_and_exit "Failed to restore '${pdf_path}'." # Put the good copy back
-		log_message WARN "RESTORED '${pdf_path}': the damaged version was discarded"                                                                                      # Report it
-	else # A new file
-		rm -f -- "$pdf_path"                                 # Delete it permanently
-		log_message WARN "DELETED damaged PDF '${pdf_path}'" # Report it
-	fi                                                       # End of the tracked check
-	unset 'INVALID_PDFS[$pdf_path]' 'INVALID_DUE[$pdf_path]' # Forget it
-	TOTAL_PDFS_DELETED=$((TOTAL_PDFS_DELETED + 1))           # Count it
+	delete_bad_pdf "$pdf_path"                                                                # Delete it
 } # End of handle_invalid_pdf
 
-# Cuts one page range out of the input copy, compresses it and validates it.
-# Returns 1 only if the pages themselves cannot be extracted.
-function compress_chunk() { # Handles one block of pages from start to finish
-	local tag="$1" first_page="$2" last_page="$3" chunk_total="$4" source_pdf="$5" chunk_dir="$6" label_path="$7"                    # Chunk number, its page range, the chunk count, the input copy, the work folder and the original path for logs
-	local raw_chunk="${chunk_dir}/chunk_${tag}.pdf" packed_chunk="${chunk_dir}/compressed_${tag}.pdf"                                # Unique input and output files for this chunk
-	local expected_pages=$((last_page - first_page + 1)) exit_code=0 raw_size packed_size                                            # Pages this chunk must keep, and working variables
-	log_message INFO "CHUNK ${tag}/${chunk_total} of '${label_path}': pages ${first_page}-${last_page} (${expected_pages}) starting" # Announce the chunk
+# Produces one good compressed copy of a page range. Every attempt starts again:
+# cut out the pages, check them, compress them, check the result.
+# Returns 0 = good copy, 1 = bad on every attempt, 2 = Ghostscript timed out or was killed.
+function compress_checked() { # Compresses a whole PDF or one block, with a limited number of attempts
+	local source_pdf="$1" output_pdf="$2" first_page="$3" last_page="$4" total_pages="$5" label="$6"       # Input copy, result, page range, page count and name for the log
+	local expected_pages=$((last_page - first_page + 1)) attempt exit_code result=1 part_pdf="$source_pdf" # Working variables
+	for ((attempt = 1; attempt <= MAX_COMPRESSION_ATTEMPTS; attempt++)); do                                # Never loops forever
+		exit_code=0                                # Reset for this attempt
+		rm -f -- "$output_pdf"                     # Delete the previous bad copy
+		if ((expected_pages != total_pages)); then # A block has to be cut out first
+			part_pdf="${output_pdf}.part.pdf"                                                                                                                            # Where the block goes
+			rm -f -- "$part_pdf"                                                                                                                                         # Delete the previous block
+			run_logged_command "qpdf-split" "$QPDF_TIMEOUT_SECONDS" qpdf "$source_pdf" --pages "$source_pdf" "${first_page}-${last_page}" -- "$part_pdf" || exit_code=$? # Extract the pages
+			if [[ $exit_code -ne 0 && $exit_code -ne 3 ]] || ! validate_compressed_pdf "$part_pdf" "$expected_pages" "${label} block"; then                              # Check the block
+				log_message WARN "BAD BLOCK '${label}': attempt ${attempt}/${MAX_COMPRESSION_ATTEMPTS}" # Report it
+				continue                                                                                # Split again
+			fi          # End of the block check
+			exit_code=0 # Warnings from QPDF are not a failure
+		fi                                                                                                                                                             # End of the split
+		run_logged_command "ghostscript ${label}" "$GHOSTSCRIPT_TIMEOUT_SECONDS" gs "${GHOSTSCRIPT_OPTIONS[@]}" -sOutputFile="$output_pdf" "$part_pdf" || exit_code=$? # Compress
+		if ((exit_code == 0)) && [[ -s $output_pdf ]] && validate_compressed_pdf "$output_pdf" "$expected_pages" "${label} compressed"; then                           # Check the copy
+			[[ $part_pdf == "$source_pdf" ]] || rm -f -- "$part_pdf" # The block is no longer needed
+			return 0                                                 # Good copy
+		fi                                                                                                            # End of the copy check
+		result=1                                                                                                      # A bad copy
+		if ((exit_code == 124 || exit_code == 137)); then result=2; fi                                                # Not proof that the PDF is bad
+		log_message WARN "BAD COPY '${label}': attempt ${attempt}/${MAX_COMPRESSION_ATTEMPTS} (gs exit ${exit_code})" # Report it
+	done                                                     # End of the attempts
+	rm -f -- "$output_pdf"                                   # Leave no bad copy behind
+	[[ $part_pdf == "$source_pdf" ]] || rm -f -- "$part_pdf" # Nor a block
+	return "$result"                                         # Tell the caller why it failed
+} # End of compress_checked
 
-	run_logged_command "qpdf-split ${tag}" "$QPDF_TIMEOUT_SECONDS" qpdf "$source_pdf" --pages "$source_pdf" "${first_page}-${last_page}" -- "$raw_chunk" || exit_code=$? # Extract the page range; the input is the first file so document-level data is kept
-	if [[ $exit_code -ne 0 && $exit_code -ne 3 ]]; then                                                                                                                  # Exit code 3 means warnings only
-		log_message WARN "CHUNK ${tag}/${chunk_total} of '${label_path}': page extraction failed (exit ${exit_code})" # Say what failed
-		return 1                                                                                                      # Report failure
-	fi                               # End of the extraction check
-	if [[ ! -s "$raw_chunk" ]]; then # The extracted file must exist and not be empty
-		log_message WARN "CHUNK ${tag}/${chunk_total} of '${label_path}': page extraction produced no file" # Say what failed
-		return 1                                                                                            # Report failure
-	fi                                     # End of the existence check
-	raw_size=$(stat -c %s -- "$raw_chunk") # Size before compression, for the log
-
-	exit_code=0                                                                                                                                                                                        # Reset for the next command
-	run_logged_command "ghostscript chunk ${tag}/${chunk_total} ${label_path}" "$GHOSTSCRIPT_TIMEOUT_SECONDS" gs "${GHOSTSCRIPT_OPTIONS[@]}" -sOutputFile="$packed_chunk" "$raw_chunk" || exit_code=$? # Compress this chunk with the same options as a normal PDF
-	if ((exit_code != 0)) || [[ ! -s "$packed_chunk" ]] || ! validate_compressed_pdf "$packed_chunk" "$expected_pages" "qpdf-check ${tag}"; then                                                       # Any problem with the compressed block
-		log_message WARN "CHUNK ${tag}/${chunk_total} of '${label_path}': compression failed (gs exit ${exit_code}); using the uncompressed pages" # Say what happens instead
-		cp -- "$raw_chunk" "$packed_chunk" || return 1                                                                                             # Use the extracted pages as they are
-		validate_compressed_pdf "$packed_chunk" "$expected_pages" "qpdf-check ${tag}" || return 1                                                  # They must still be readable and complete
-	fi                    # End of the compression check
-	rm -f -- "$raw_chunk" # The uncompressed chunk is no longer needed, which saves disk space
-
-	packed_size=$(stat -c %s -- "$packed_chunk")                                                                                           # Size after compression, for the log
-	log_message INFO "CHUNK ${tag}/${chunk_total} of '${label_path}': done, $(format_bytes "$raw_size") -> $(format_bytes "$packed_size")" # Report the result
-} # End of compress_chunk
-
-# Returns 0 and leaves the validated result in $output_pdf, or returns 1 and leaves
-# nothing behind. It only reads $input_pdf, which is a private copy of the original.
-function compress_pdf_in_chunks() { # Splits a PDF into page ranges, compresses them one by one, merges and validates the result
-	local pdf_path="$1" input_pdf="$2" output_pdf="$3" total_pages="$4"                                                # Original path (for logs), the private copy to read, where the result goes and its page count
-	local chunk_total chunk_dir merged_pdf started_epoch width=3 index tag merge_arguments=() first_compressed=""      # Working variables
-	local first_page=1 last_page merge_exit_code=0                                                                     # Page range and merge result
-	started_epoch=$(date +%s)                                                                                          # Remember the start time
-	chunk_total=$(((total_pages + PDF_CHUNK_PAGES - 1) / PDF_CHUNK_PAGES))                                             # Round up: 26 pages -> 2 blocks (25 + 1)
-	if ((${#chunk_total} > width)); then width=${#chunk_total}; fi                                                     # Enough digits for the chunk numbers
-	log_message INFO "SPLIT COMPRESSION '${pdf_path}': ${total_pages} pages -> ${chunk_total} chunk(s), one at a time" # Announce the plan
-	chunk_dir=$(mktemp -d "${WORK_DIRECTORY}/split.XXXXXX")                                                            # A private folder for this PDF's chunks
-
-	for ((index = 1; index <= chunk_total; index++)); do # One chunk after another, so only one Ghostscript runs
-		last_page=$((first_page + PDF_CHUNK_PAGES - 1))                                                                  # Last page of a full block
-		if ((last_page > total_pages)); then last_page=$total_pages; fi                                                  # The last block takes what is left
-		printf -v tag '%0*d' "$width" "$index"                                                                           # Zero-padded chunk number
-		if ! compress_chunk "$tag" "$first_page" "$last_page" "$chunk_total" "$input_pdf" "$chunk_dir" "$pdf_path"; then # Process this block
-			log_message WARN "SPLIT COMPRESSION '${pdf_path}': chunk ${tag} failed" # Report it
-			rm -rf -- "$chunk_dir"                                                  # Remove this PDF's temporary chunks
-			return 1                                                                # The caller decides what happens next
-		fi                      # End of the chunk check
-		if ((index == 1)); then # The first chunk is the primary input of the merge
-			first_compressed="${chunk_dir}/compressed_${tag}.pdf" # Remember it
-		else # Every later chunk is appended
-			merge_arguments+=("${chunk_dir}/compressed_${tag}.pdf" "1-z") # Every page of this chunk
-		fi                            # End of the position check
-		first_page=$((last_page + 1)) # The next chunk starts after this one
-	done # End of the chunk loop
-
-	merged_pdf="${chunk_dir}/merged.pdf"                                                                                                                          # Where the merged document will be written
-	run_logged_command "qpdf-merge" "$QPDF_TIMEOUT_SECONDS" qpdf "$first_compressed" --pages . 1-z "${merge_arguments[@]}" -- "$merged_pdf" || merge_exit_code=$? # "." means the primary input; the rest are appended in order
-	if [[ ($merge_exit_code -ne 0 && $merge_exit_code -ne 3) || ! -s "$merged_pdf" ]]; then                                                                       # Exit code 3 means warnings only
-		log_message WARN "SPLIT COMPRESSION '${pdf_path}': merging failed (exit ${merge_exit_code})" # Report it
-		rm -rf -- "$chunk_dir"                                                                       # Remove this PDF's temporary chunks
-		return 1                                                                                     # The caller decides what happens next
-	fi # End of the merge check
-
-	if ! validate_compressed_pdf "$merged_pdf" "$total_pages" "qpdf-check merged"; then # Integrity and page count of the merged document
-		rm -rf -- "$chunk_dir" # Remove this PDF's temporary chunks
-		return 1               # The caller decides what happens next
-	fi                                                                                                # End of the validation
-	mv -- "$merged_pdf" "$output_pdf"                                                                 # Same filesystem (both in the work directory), so this is a rename
-	rm -rf -- "$chunk_dir"                                                                            # The chunks are no longer needed
-	log_message INFO "SPLIT COMPRESSION '${pdf_path}': finished in $(($(date +%s) - started_epoch))s" # Report the duration
+# Returns 0 with the checked result in $output_pdf, otherwise the codes of compress_checked.
+function compress_pdf_in_chunks() { # Splits a PDF, compresses the blocks one by one, merges and checks the result
+	local pdf_path="$1" input_pdf="$2" output_pdf="$3" total_pages="$4"                                      # Name for the log, private copy, result and page count
+	local chunk_dir chunk_file first_page last_page attempt exit_code=0 result=0 files=()                    # Working variables
+	log_message INFO "SPLIT COMPRESSION '${pdf_path}': ${total_pages} pages in blocks of ${PDF_CHUNK_PAGES}" # Announce the plan
+	chunk_dir=$(mktemp -d "${WORK_DIRECTORY}/split.XXXXXX")                                                  # A private folder for this PDF
+	for ((first_page = 1; first_page <= total_pages; first_page += PDF_CHUNK_PAGES)); do                     # One block after another
+		last_page=$((first_page + PDF_CHUNK_PAGES - 1))                                                                                                   # Last page of a full block
+		if ((last_page > total_pages)); then last_page=$total_pages; fi                                                                                   # The last block takes what is left
+		chunk_file="${chunk_dir}/${first_page}.pdf"                                                                                                       # The compressed block
+		compress_checked "$input_pdf" "$chunk_file" "$first_page" "$last_page" "$total_pages" "${pdf_path} pages ${first_page}-${last_page}" || result=$? # Compress with retries
+		if ((result != 0)); then                                                                                                                          # This block could not be produced
+			rm -rf -- "$chunk_dir" # Remove the temporary files
+			return "$result"       # Pass the reason on
+		fi                           # End of the block check
+		files+=("$chunk_file" "1-z") # Keep the page order
+	done                                                                    # End of the block loop
+	result=1                                                                # Until a merge passes the check
+	for ((attempt = 1; attempt <= MAX_COMPRESSION_ATTEMPTS; attempt++)); do # Merge, check, and retry if bad
+		exit_code=0                                                                                                                               # Reset for this attempt
+		rm -f -- "$output_pdf"                                                                                                                    # Delete the previous bad copy
+		run_logged_command "qpdf-merge" "$QPDF_TIMEOUT_SECONDS" qpdf "${files[0]}" --pages . 1-z "${files[@]:2}" -- "$output_pdf" || exit_code=$? # "." is the first block
+		if [[ $exit_code -eq 0 || $exit_code -eq 3 ]] && validate_compressed_pdf "$output_pdf" "$total_pages" "${pdf_path} merged"; then          # Check the merged file
+			result=0 # Good
+			break    # Stop retrying
+		fi                                                                                         # End of the merge check
+		log_message WARN "BAD MERGE '${pdf_path}': attempt ${attempt}/${MAX_COMPRESSION_ATTEMPTS}" # Report it
+		rm -f -- "$output_pdf"                                                                     # Delete the bad copy
+	done                   # End of the merge attempts
+	rm -rf -- "$chunk_dir" # The blocks are no longer needed
+	return "$result"       # 0 = good
 } # End of compress_pdf_in_chunks
 
 # A rename within one filesystem is atomic: a reader sees either the complete old
@@ -723,7 +715,11 @@ function replace_original_atomically() { # Replaces a PDF with its compressed ve
 		log_message WARN "REPLACE FAILED '${target_pdf}': could not prepare the new file; the original was not modified" # Explain what happened
 		rm -f -- "$staging_file"                                                                                         # Remove the half-written copy
 		return 1                                                                                                         # The caller keeps the original
-	fi                                                                                                # End of the preparation
+	fi                                                                                                                     # End of the preparation
+	if ! validate_compressed_pdf "$staging_file" "$(count_pdf_pages "$compressed_file")" "${target_pdf} replacement"; then # Check the copied file too
+		rm -f -- "$staging_file" # Delete the bad copy
+		return 1                 # The caller keeps the original
+	fi                                                                                                # End of the replacement check
 	if [[ "$(stat -c '%Y %s' -- "$target_pdf" 2>/dev/null || true)" != "$expected_signature" ]]; then # Last check: the original must still be exactly what was compressed
 		log_message WARN "REPLACE SKIPPED '${target_pdf}': the original changed in the meantime; it was not modified" # Explain what happened
 		rm -f -- "$staging_file"                                                                                      # Discard the prepared file
@@ -737,15 +733,15 @@ function replace_original_atomically() { # Replaces a PDF with its compressed ve
 } # End of replace_original_atomically
 
 # Flow for one PDF:
-#   copy -> validate -> (split workflow if large, else single Ghostscript run)
+#   copy -> validate -> compress (in blocks if large), with limited retries
 #   -> check the original did not change meanwhile -> replace it if the result is
 #   valid and smaller -> enforce the GitHub size limit -> git add.
-# If the split workflow fails, the whole-file workflow is used as a fallback.
+# A PDF that gives a bad copy on every attempt is deleted.
 function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if smaller, then stages it
 	local pdf_path="$1" position_text="$2"                                                              # The PDF path and a progress label such as [3/57]
 	local temporary_input="${WORK_DIRECTORY}/input.pdf" temporary_output="${WORK_DIRECTORY}/output.pdf" # Work on copies inside the private temporary folder
 	local original_size original_signature compressed_size final_size                                   # Variables for sizes and the change-detection value
-	local page_count="" used_split=0 output_is_usable=1 gs_exit_code=0 verdict=0                        # Page count, strategy flag, validation results and Ghostscript status
+	local page_count="" used_split=0 output_is_usable=1 result=0 verdict=0                              # Page count, strategy flag, validation results and Ghostscript status
 
 	original_size=$(stat -c %s -- "$pdf_path")                                                       # %s is the size in bytes before compression
 	original_signature=$(stat -c '%Y %s' -- "$pdf_path")                                             # Time and size together reveal later whether the file was replaced
@@ -756,38 +752,34 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 	validate_source_pdf "$temporary_input" "$pdf_path" || verdict=$? # Check the copy before any split or compression
 	if ((verdict != 0)); then                                        # Damaged or unreadable
 		rm -f -- "$temporary_input"                                     # Remove the copy
-		handle_invalid_pdf "$pdf_path" "$original_signature" "$verdict" # Delete, restore or remember it
+		handle_invalid_pdf "$pdf_path" "$original_signature" "$verdict" # Delete or remember it
 		return 0                                                        # Not compressed or staged
 	fi                                               # End of the validity check
 	page_count=$(count_pdf_pages "$temporary_input") # Page count of the valid PDF
 
 	if [[ $page_count -gt $PDF_CHUNK_PAGES ]]; then # More pages than one block: split it
-		if compress_pdf_in_chunks "$pdf_path" "$temporary_input" "$temporary_output" "$page_count"; then # Split, compress, merge, validate
-			used_split=1 # The output is already validated
-		else # Any problem in the split workflow
-			log_message WARN "'${pdf_path}': split compression failed; falling back to whole-file compression" # Say what happens next
-			rm -f -- "$temporary_output"                                                                       # Remove any partial result
-		fi # End of the split attempt
+		used_split=1                                                                                         # Remember the method
+		compress_pdf_in_chunks "$pdf_path" "$temporary_input" "$temporary_output" "$page_count" || result=$? # Split, compress, merge, check
+	else # Small PDF
+		compress_checked "$temporary_input" "$temporary_output" 1 "$page_count" "$page_count" "$pdf_path" || result=$? # Compress and check
 	fi # End of the strategy choice
-
-	if [[ $used_split -eq 0 ]]; then # Small PDF or failed split attempt: one Ghostscript run
-		run_logged_command "ghostscript ${pdf_path}" "$GHOSTSCRIPT_TIMEOUT_SECONDS" gs "${GHOSTSCRIPT_OPTIONS[@]}" -sOutputFile="$temporary_output" "$temporary_input" || gs_exit_code=$? # Run Ghostscript with a time limit
-		if ((gs_exit_code != 0)); then                                                                                                                                                    # Failure or timeout
-			log_message WARN "'${pdf_path}': Ghostscript failed or timed out (exit ${gs_exit_code}); keeping the original"
-			output_is_usable=0
-		elif [[ ! -s "$temporary_output" ]]; then # Missing or empty output
-			log_message WARN "'${pdf_path}': Ghostscript produced an empty file; keeping the original"
-			output_is_usable=0
-		elif ! validate_compressed_pdf "$temporary_output" "$page_count"; then # Check the result like a merged one
-			output_is_usable=0 # Do not use it; the original stays
-		fi # End of the validation
-	fi # End of the whole-file workflow
 
 	if [[ "$(stat -c '%Y %s' -- "$pdf_path" 2>/dev/null || true)" != "$original_signature" ]]; then # Compare the current time and size with those recorded before compression
 		log_message WARN "'${pdf_path}' changed during compression; it will be handled later." # The file was changed, so the compressed version is out of date
 		rm -f -- "$temporary_input" "$temporary_output"                                        # Remove both temporary files
 		return 0                                                                               # Leave the PDF for a later cycle
 	fi # End of the change check
+
+	if ((result == 1)); then # Bad on every attempt
+		verify_free_disk_space                                                                                                                                                                    # A full disk must not cause deletions
+		gs -q -dBATCH -dNOPAUSE -sDEVICE=pdfwrite -sOutputFile="${WORK_DIRECTORY}/selftest.pdf" -c showpage >/dev/null 2>&1 || fail_and_exit "Ghostscript itself is failing; no PDF was deleted." # Nor must a broken Ghostscript
+		rm -f -- "$temporary_input" "$temporary_output"                                                                                                                                           # Remove the temporary files
+		delete_bad_pdf "$pdf_path"                                                                                                                                                                # Give up on this PDF
+		return 0                                                                                                                                                                                  # Continue with the next one
+	elif ((result != 0)); then # Timed out or killed
+		log_message WARN "'${pdf_path}': compression timed out or was killed; keeping the original" # Explain
+		output_is_usable=0                                                                          # Keep it
+	fi # End of the result check
 
 	compressed_size=$(stat -c %s -- "$temporary_output" 2>/dev/null || echo 0) # Size of the compressed result
 	TOTAL_BYTES_BEFORE=$((TOTAL_BYTES_BEFORE + original_size))                 # Add the original size to the running total
@@ -825,6 +817,13 @@ function compress_and_stage_pdf() { # Compresses one PDF, replaces it only if sm
 		fi # End of the reason
 	fi                                              # End of the size comparison
 	rm -f -- "$temporary_input" "$temporary_output" # Remove whatever temporary files remain
+
+	verdict=0                                                 # Reset before the last check
+	validate_source_pdf "$pdf_path" "$pdf_path" || verdict=$? # Check the file on disk that is about to be committed
+	if ((verdict != 0)); then                                 # Bad after compression
+		handle_invalid_pdf "$pdf_path" "$(stat -c '%Y %s' -- "$pdf_path")" "$verdict" # Delete it (once it has settled) or remember it
+		return 0                                                                      # Never stage a bad file
+	fi # End of the last check
 
 	final_size=$(stat -c %s -- "$pdf_path")               # Size of the file that would be committed
 	if [[ $final_size -gt $GITHUB_MAX_FILE_BYTES ]]; then # Check it against GitHub's limit
@@ -914,8 +913,8 @@ function pull_and_push_once() { # One attempt to synchronise with the remote
 } # End of pull_and_push_once
 
 function sync_with_remote() { # Repeats pull and push until both succeed
-	local attempt=0 delay=$NETWORK_RETRY_DELAY_SECONDS # Attempt counter and first pause
-	while true; do                                     # Loop until success or a fatal condition
+	local attempt=0 delay=$((NETWORK_RETRY_DELAY_SECONDS < NETWORK_RETRY_MAX_DELAY_SECONDS ? NETWORK_RETRY_DELAY_SECONDS : NETWORK_RETRY_MAX_DELAY_SECONDS)) # Attempt counter and first pause
+	while true; do                                                                                                                                           # Loop until success or a fatal condition
 		attempt=$((attempt + 1))    # Count this attempt
 		if pull_and_push_once; then # Try to pull and push
 			return 0 # Both worked, so leave
