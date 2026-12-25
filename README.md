@@ -2215,13 +2215,16 @@ source .venv/bin/activate
 pip install -r requirements.txt
 
 # Install the required Python packages
-pip install playwright pymupdf
+pip install playwright invisible-playwright pymupdf
 
 # Install Playwright system dependencies
 playwright install --with-deps
 
 # Install Playwright Chromium
 playwright install chromium
+
+# Install Invisible-Playwright Engine
+invisible-playwright fetch
 
 # Run the script
 python3 main.py
